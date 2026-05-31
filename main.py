@@ -1,161 +1,206 @@
-from collectors.orgao import analisar_orgao
-from collectors.contratos import buscar_fornecedores_infra
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+from collectors.pncp      import buscar_um_edital
+from collectors.obrasgov  import buscar_obra_paralisada
+from collectors.tcesp     import buscar_iegm
+from collectors.contratos import buscar_aditivos, buscar_fornecedores_infra
+from collectors.empresa   import analisar_fornecedores
+from collectors.mercado   import buscar_inteligencia_mercado
+
+# ---------------------------------------------------------------------------
+# Parâmetros de entrada
+# ---------------------------------------------------------------------------
+CNPJ        = "51885242000140"   # Prefeitura Municipal de Campinas — SP
+CODIGO_IBGE = "3509502"
+
+SEP  = "=" * 60
+SEP2 = "-" * 60
 
 
-def _fmt_reais(valor) -> str:
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _reais(valor) -> str:
     if valor is None:
         return "Não informado"
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def imprimir_edital(edital: dict):
-    numero    = edital.get("numeroControlePNCP", "N/A")
-    orgao     = edital.get("orgaoEntidade", {}).get("razaoSocial", "N/A")
-    objeto    = edital.get("objetoCompra", "N/A")
-    valor     = edital.get("valorTotalEstimado")
-    publicado = edital.get("dataPublicacaoPncp", "N/A")
-
-    print("=" * 60)
-    print("           EDITAL ENCONTRADO — PNCP")
-    print("=" * 60)
-    print(f"  Número:      {numero}")
-    print(f"  Órgão:       {orgao}")
-    print(f"  Objeto:      {objeto}")
-    print(f"  Valor est.:  {_fmt_reais(valor)}")
-    print(f"  Publicação:  {publicado}")
-    print("=" * 60)
+def _pct(valor) -> str:
+    if valor is None:
+        return "N/A"
+    return f"{valor:.1f}%"
 
 
-def imprimir_obra(obra: dict):
-    nome      = obra.get("nome", "N/A")
-    situacao  = obra.get("situacao", "N/A")
-    uf        = obra.get("uf", "N/A")
-
-    executores = obra.get("executores", [])
-    orgao = executores[0].get("nome", "Não informado") if executores else "Não informado"
-
-    fontes = obra.get("fontesDeRecurso", [])
-    valor = sum(f.get("valorInvestimentoPrevisto") or 0 for f in fontes) or None
-
-    percentual = obra.get("percentualExecucaoFisica")
-    percentual_fmt = f"{percentual}%" if percentual is not None else "Não informado"
-
-    municipio        = obra.get("municipio", "Não informado")
-    data_atualizacao = obra.get("dataSituacao", "N/A")
-
-    print("=" * 60)
-    print("        OBRA PARALISADA — OBRASGOV.BR")
-    print("=" * 60)
-    print(f"  Nome:        {nome}")
-    print(f"  Município:   {municipio} / {uf}")
-    print(f"  Órgão:       {orgao}")
-    print(f"  Valor prev.: {_fmt_reais(valor)}")
-    print(f"  Execução:    {percentual_fmt}")
-    print(f"  Situação:    {situacao}")
-    print(f"  Atualização: {data_atualizacao}")
-    print("=" * 60)
-
-
-def imprimir_iegm(iegm: dict):
-    print("=" * 60)
-    print("         IEG-M — TCE-SP / EFETIVIDADE DA GESTÃO")
-    print("=" * 60)
-    print(f"  Município:      {iegm.get('municipio', 'N/A')}")
-    print(f"  Ano:            {iegm.get('ano', 'N/A')}")
-    print(f"  Índice Geral:   {iegm.get('indice_geral', 'N/A')}")
-    print(f"  Classificação:  {iegm.get('classificacao', 'N/A')}")
-    print("=" * 60)
-
-
-def imprimir_aditivos(resumo: dict):
-    maior = resumo.get("maior_aditivo", {})
-    objeto = (maior.get("objeto") or "N/A")[:70]
-
-    print("=" * 60)
-    print("      ANÁLISE DE ADITIVOS — PNCP (últimos 365 dias)")
-    print("=" * 60)
-    print(f"  Total analisado:   {resumo['total_contratos']} contratos")
-    print(f"  Com aditivos:      {resumo['com_aditivos']} ({resumo['percentual']}%)")
-    print(f"  Maior aditivo:     {maior.get('qtd_aditivos', 0)} aditivo(s)")
-    print(f"  Objeto:            {objeto}")
-    print(f"  Valor inicial:     {_fmt_reais(maior.get('valor_inicial'))}")
-    print(f"  Valor atual:       {_fmt_reais(maior.get('valor_atual'))}")
-    print("=" * 60)
-
-
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 def main():
-    cnpj        = "51885242000140"  # Prefeitura de Campinas
-    codigo_ibge = "3509502"
+    t_inicio = time.time()
 
-    print("=" * 60)
-    print(f"   ANÁLISE DO ÓRGÃO — CNPJ {cnpj}")
-    print("=" * 60)
+    print(SEP)
+    print(f"  ANÁLISE DO ÓRGÃO — CNPJ {CNPJ}")
+    print(SEP)
     print()
 
-    resultado = analisar_orgao(cnpj, codigo_ibge=codigo_ibge)
+    # --- Coleta paralela das 5 fontes ---
+    tarefas = {
+        "edital":       lambda: buscar_um_edital(CNPJ),
+        "obra":         lambda: buscar_obra_paralisada(CNPJ),
+        "iegm":         lambda: buscar_iegm(CODIGO_IBGE),
+        "aditivos":     lambda: buscar_aditivos(CNPJ),
+        "fornecedores": lambda: buscar_fornecedores_infra(CNPJ, anos=3),
+    }
 
-    edital = resultado["edital"]
+    resultados = {}
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = {executor.submit(fn): nome for nome, fn in tarefas.items()}
+        for future in as_completed(futures):
+            nome = futures[future]
+            try:
+                resultados[nome] = future.result()
+            except Exception as e:
+                print(f"  [ERRO] {nome}: {e}")
+                resultados[nome] = None
+
+    edital       = resultados.get("edital")
+    obra         = resultados.get("obra")
+    iegm         = resultados.get("iegm")
+    aditivos     = resultados.get("aditivos")
+    res_forn     = resultados.get("fornecedores")
+
+    # --- Enriquecimento sequencial pós-paralelo ---
+    fornecedores_enriquecidos = None
+    if res_forn and res_forn.get("fornecedores"):
+        fornecedores_enriquecidos = analisar_fornecedores(res_forn["fornecedores"])
+
+    inteligencia = None
+    if edital:
+        objeto_edital = edital.get("objetoCompra", "")
+        if objeto_edital:
+            inteligencia = buscar_inteligencia_mercado(objeto_edital)
+
+    # -----------------------------------------------------------------------
+    # BLOCO 1 — Edital
+    # -----------------------------------------------------------------------
+    print("EDITAL ENCONTRADO — PNCP")
     if edital is None:
-        print("Nenhum edital de infraestrutura encontrado para este órgão.")
+        print("  Nenhum edital de infraestrutura encontrado para este órgão.")
     else:
-        imprimir_edital(edital)
-
+        print(f"  Número:  {edital.get('numeroControlePNCP', 'N/A')}")
+        print(f"  Objeto:  {edital.get('objetoCompra', 'N/A')}")
+        print(f"  Valor:   {_reais(edital.get('valorTotalEstimado'))}")
+        print(f"  Data:    {edital.get('dataPublicacaoPncp', 'N/A')}")
     print()
 
-    obra = resultado["obra_paralisada"]
-    if obra is None:
-        print("Nenhuma obra paralisada encontrada para este órgão.")
-    else:
-        imprimir_obra(obra)
-
-    print()
-
-    iegm = resultado["iegm"]
+    # -----------------------------------------------------------------------
+    # BLOCO 2 — IEG-M
+    # -----------------------------------------------------------------------
+    print("IEG-M — EFETIVIDADE DA GESTÃO")
     if iegm is None:
-        print("IEG-M não disponível para este órgão.")
+        print("  IEG-M indisponível — servidor TCE-SP instável. Tente novamente mais tarde.")
     else:
-        imprimir_iegm(iegm)
-
+        print(f"  Município:      {iegm.get('municipio', 'N/A')}")
+        print(f"  Ano:            {iegm.get('ano', 'N/A')}")
+        print(f"  Índice Geral:   {iegm.get('indice_geral', 'N/A')}")
+        print(f"  Classificação:  {iegm.get('classificacao', 'N/A')}")
     print()
 
-    aditivos = resultado["aditivos"]
+    # -----------------------------------------------------------------------
+    # BLOCO 3 — Obras paralisadas
+    # -----------------------------------------------------------------------
+    print("OBRAS PARALISADAS")
+    if obra is None:
+        print("  Nenhuma obra paralisada encontrada para este órgão.")
+    else:
+        fontes = obra.get("fontesDeRecurso", [])
+        valor  = sum(f.get("valorInvestimentoPrevisto") or 0 for f in fontes) or None
+        pct    = obra.get("percentualExecucaoFisica")
+        print(f"  Nome:      {obra.get('nome', 'N/A')}")
+        print(f"  Município: {obra.get('municipio', 'N/A')} / {obra.get('uf', 'N/A')}")
+        print(f"  Valor:     {_reais(valor)}")
+        print(f"  Execução:  {f'{pct}%' if pct is not None else 'Não informado'}")
+        print(f"  Situação:  {obra.get('situacao', 'N/A')}")
+    print()
+
+    # -----------------------------------------------------------------------
+    # BLOCO 4 — Aditivos
+    # -----------------------------------------------------------------------
+    print("ADITIVOS — últimos 365 dias")
     if aditivos is None:
-        print("Não foi possível analisar aditivos.")
+        print("  Não foi possível analisar aditivos.")
     else:
-        imprimir_aditivos(aditivos)
+        print(f"  Total analisado: {aditivos.get('total_contratos', 0)} contratos")
+        print(f"  Com aditivos:    {aditivos.get('com_aditivos', 0)} ({_pct(aditivos.get('percentual'))})")
+    print()
 
+    print(SEP2)
+    print()
 
-def imprimir_fornecedores_infra(resultado: dict):
-    print("=" * 60)
-    print("   FORNECEDORES DE INFRA — PNCP (últimos 3 anos)")
-    print("=" * 60)
-    print(f"  Total contratos de infra: {resultado['total_contratos_infra']}")
-    print(f"  Janela analisada:         {resultado['janela_anos']} anos")
-    fornecedores = resultado.get("fornecedores", [])
-    if not fornecedores:
-        print("  Nenhum fornecedor encontrado.")
+    # -----------------------------------------------------------------------
+    # BLOCO 5 — Histórico de fornecedores + sanções
+    # -----------------------------------------------------------------------
+    anos_cob = res_forn.get("cobertura_real_anos", 0) if res_forn else 0
+    print(f"HISTÓRICO DO ÓRGÃO — contratos de infra (últimos {anos_cob} ano(s) com dados)")
+    if res_forn is None:
+        print("  Não foi possível buscar histórico de fornecedores.")
+    elif not res_forn.get("fornecedores"):
+        print("  Nenhum fornecedor de infra encontrado.")
     else:
+        anos_str = ", ".join(str(a) for a in res_forn.get("anos_com_dados", []))
+        print(f"  Cobertura: {anos_str}")
+        print(f"  Total contratos infra: {res_forn.get('total_contratos_infra', 0)}")
         print()
-        for i, f in enumerate(fornecedores, 1):
-            aditivos = "Sim" if f["tem_aditivos"] else "Não"
-            print(f"  {i}. {f['nome']}")
-            print(f"     CNPJ:            {f['cnpj']}")
-            print(f"     Contratos:       {f['total_contratos']}")
-            print(f"     Valor total:     {_fmt_reais(f['valor_total'])}")
-            print(f"     Tem aditivos:    {aditivos}")
+        lista = fornecedores_enriquecidos or res_forn["fornecedores"]
+        for i, f in enumerate(lista, 1):
+            sancoes_count = f.get("sancoes_count", 0)
+            if f.get("tem_sancao"):
+                sancao_txt = f"⚠  {sancoes_count} sanção(ões) encontrada(s)"
+                mais_rec   = f.get("sancao_mais_recente") or {}
+                if mais_rec:
+                    sancao_txt += f" | mais recente: {mais_rec.get('tipo','N/A')} ({mais_rec.get('data_inicio','?')} a {mais_rec.get('data_fim','?')})"
+            else:
+                sancao_txt = "OK Nenhuma sanção no CEIS"
+            print(f"  {i}. {f.get('nome', 'N/A')} ({f.get('cnpj', 'N/A')})")
+            print(f"     Contratos: {f.get('total_contratos', 0)} | Valor: {_reais(f.get('valor_total'))}")
+            print(f"     Sanções:   {sancao_txt}")
             print()
-    print("=" * 60)
+    print()
+
+    print(SEP2)
+    print()
+
+    # -----------------------------------------------------------------------
+    # BLOCO 6 — Inteligência de mercado
+    # -----------------------------------------------------------------------
+    print("INTELIGÊNCIA DE MERCADO")
+    if inteligencia is None:
+        print("  Dados de mercado indisponíveis — rode scripts/ingerir_pncp.py primeiro.")
+    else:
+        tipo = inteligencia.get("tipo_obra", "N/A")
+        print(f"  Tipo de obra: {tipo} em SP")
+        print(f"  Base: {inteligencia.get('nota_cobertura', '')}")
+        print(f"  Desconto mediano:  {_pct(inteligencia.get('desconto_mediano_pct'))}")
+        print(f"  Faixa:             {_pct(inteligencia.get('desconto_minimo_pct'))} a {_pct(inteligencia.get('desconto_maximo_pct'))}")
+        print(f"  Acréscimos:        {inteligencia.get('acrescimos_count', 0)} contratos ({_pct(inteligencia.get('acrescimos_pct_total'))})")
+        valor_edital = edital.get("valorTotalEstimado") if edital else None
+        if valor_edital:
+            desc = inteligencia.get("desconto_mediano_pct") or 0
+            proposta = valor_edital * (1 - desc / 100)
+            print()
+            print(f"  Valor estimado do edital:     {_reais(valor_edital)}")
+            print(f"  Proposta com desconto mediano ({_pct(desc)}): {_reais(proposta)}")
+    print()
+
+    print(SEP)
+    t_total = time.time() - t_inicio
+    print(f"  Tempo total de execução: {t_total:.1f}s")
+    print(SEP)
 
 
 if __name__ == "__main__":
     main()
-
-    print()
-    print("=" * 60)
-    print("   TESTE — buscar_fornecedores_infra")
-    print("=" * 60)
-    infra = buscar_fornecedores_infra("51885242000140")
-    if infra is None:
-        print("Erro ao buscar fornecedores de infra.")
-    else:
-        imprimir_fornecedores_infra(infra)
