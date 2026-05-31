@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+data/pncp_infra.db
+data/pncp_infra.db-shm
+data/pncp_infra.db-wal
+data/20260529_CEIS.csv
