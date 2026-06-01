@@ -341,6 +341,98 @@ def extrair_planilha(caminho_pdf: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Extração de cronograma físico financeiro
+# ---------------------------------------------------------------------------
+_RE_CRON_ITEM   = re.compile(r'^(\d+\.\d+)\s+')
+_RE_CRON_TOTAL  = re.compile(r'R\$\s*([\d.]+,\d{2})')
+_RE_CRON_PARCELA = re.compile(r'([\d.]+,\d{2})\s*-\s*(\d+)%')
+
+
+def extrair_cronograma(caminho_pdf: str) -> dict:
+    """
+    Extrai itens e distribuição temporal do cronograma físico financeiro em PDF.
+
+    Estrutura esperada por linha de item:
+        "1.1  Descrição  1522,92 - 100%  R$ 1.522,92"
+        "8.1  Descrição  14920,83 - 50%  14920,83 - 50%  R$ 29.841,66"
+
+    Parâmetros:
+        caminho_pdf — caminho para o arquivo PDF do cronograma.
+
+    Retorno:
+        dict com valor_total (soma dos totais) e lista de itens com parcelas
+        na ordem em que aparecem na linha. Linhas malformadas são ignoradas.
+    """
+    itens: list[dict] = []
+
+    try:
+        with pdfplumber.open(caminho_pdf) as pdf:
+            for pag in pdf.pages:
+                txt = pag.extract_text() or ""
+                if any(kw in txt for kw in ("Final Audit Report", "Adobe Acrobat Sign")):
+                    continue
+
+                # Juntar linhas de continuação antes de parsear
+                linhas_raw = txt.splitlines()
+                linhas: list[str] = []
+                for l in linhas_raw:
+                    l = l.strip()
+                    if not l:
+                        continue
+                    if linhas and not re.match(r'^\d', l):
+                        linhas[-1] = linhas[-1] + " " + l
+                    else:
+                        linhas.append(l)
+
+                for linha in linhas:
+                    try:
+                        # Só processa linhas que começam com número de item (ex: "1.1")
+                        if not _RE_CRON_ITEM.match(linha):
+                            continue
+
+                        item_num = _RE_CRON_ITEM.match(linha).group(1)
+
+                        # Total: último "R$ X.XXX,XX" na linha
+                        # (findall + [-1] porque rodapés como "cff 1/4" podem
+                        #  ser concatenados após o total pelo pdfplumber)
+                        totais = _RE_CRON_TOTAL.findall(linha)
+                        if not totais:
+                            continue
+                        total = _float_br(totais[-1])
+                        if total is None:
+                            continue
+
+                        # Parcelas: todos os "VALOR - XX%" antes do último R$
+                        ultimo_total = _RE_CRON_TOTAL.search(
+                            linha, pos=linha.rfind("R$")
+                        )
+                        linha_sem_total = linha[:ultimo_total.start()] if ultimo_total else linha
+                        parcelas = [
+                            {
+                                "valor":       _float_br(m.group(1)),
+                                "percentual":  float(m.group(2)),
+                            }
+                            for m in _RE_CRON_PARCELA.finditer(linha_sem_total)
+                            if _float_br(m.group(1)) is not None
+                        ]
+
+                        itens.append({
+                            "item":     item_num,
+                            "total":    total,
+                            "parcelas": parcelas,
+                        })
+
+                    except Exception:
+                        continue
+
+    except Exception as e:
+        print(f"[extrator] Erro em extrair_cronograma: {e}")
+
+    valor_total = round(sum(i["total"] for i in itens), 2)
+    return {"valor_total": valor_total, "itens": itens}
+
+
+# ---------------------------------------------------------------------------
 # Ponto de entrada unificado
 # ---------------------------------------------------------------------------
 def detectar_e_extrair(caminho_pdf: str) -> dict | None:

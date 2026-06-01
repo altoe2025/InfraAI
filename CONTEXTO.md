@@ -406,61 +406,56 @@ Diretório: `analisador/` — módulos de análise e enriquecimento de dados, in
 
 ---
 
-## Módulo Analisador — Estado atual (31/05/2026)
+## Módulo Analisador — Estado atual (01/06/2026)
 
 ### O que é
-Ferramenta independente do pipeline de órgãos. Analisa planilhas orçamentárias e cronogramas financeiros de obras públicas.  
-Entry point futuro: `main_analisador.py` (ainda não criado)  
-Pasta: `licitatech-intel/analisador/`
+Ferramenta independente do pipeline de órgãos. Analisa planilhas orçamentárias
+e cronogramas financeiros de obras públicas em PDF.
+Entry point: `main_analisador.py`
 
 ### Arquivos implementados
 
-| Arquivo | Função principal | Status |
+| Arquivo | Funções | Status |
 |---|---|---|
-| `analisador/sinapi.py` | `buscar_preco_sinapi(codigo, desonerado=False)`, `buscar_por_descricao(texto)` | ✅ Pronto |
-| `analisador/extrator.py` | `detectar_e_extrair(caminho_pdf)` — extrai planilha PDF | ✅ Pronto |
+| `analisador/sinapi.py` | `buscar_preco_sinapi()`, `buscar_por_descricao()` | ✅ |
+| `analisador/extrator.py` | `detectar_e_extrair()`, `extrair_cronograma()` | ✅ |
+| `analisador/referencia.py` | `analisar_referencias()` | ✅ |
+| `analisador/estrutural.py` | `curva_abc()`, `verificar_bdi()`, `detectar_duplicatas()`, `verificar_coerencia_cronograma()` | ✅ |
+| `analisador/simulador.py` | `simular()` | ✅ |
+| `main_analisador.py` | entry point — orquestra tudo e imprime relatório | ✅ |
 
-### Arquivos a construir
+### Análises implementadas
 
-| Arquivo | O que faz | Prioridade |
-|---|---|---|
-| `analisador/referencia.py` | Compara itens da planilha com SINAPI — desvio por item | 1 |
-| `analisador/estrutural.py` | Curva ABC, BDI, cronograma, duplicatas | 2 |
-| `analisador/simulador.py` | Decomposição BDI, lucro, desconto, ponto equilíbrio | 3 |
-| `main_analisador.py` | Entry point que orquestra tudo | 4 |
+Seção 1 — Estrutura da obra:
+- Curva ABC: rankeia itens por valor, classifica A/B/C, lista todos os itens do Grupo A
+- Verificação BDI: compara BDI declarado com faixa TCU 18–28%
+- Duplicatas: detecta mesmo código com preços unitários diferentes entre seções
+- Coerência cronograma: compara valor total e itens entre planilha e cronograma
 
-### Tabelas de referência disponíveis
-- `data/sinapi/SINAPI_Referência_2026_04.xlsx` — SINAPI abril/2026 SP
-  - Aba CSD: sem desoneração (padrão)
-  - Aba CCD: com desoneração
-  - Cruzamento por descrição (códigos zerados na CSD/CCD — fórmulas sem cache)
-  - 10.378 composições disponíveis
+Seção 2 — Comparação com referência:
+- Match SINAPI: compara itens SINAPI da planilha com tabela local (SINAPI-SINAPI apenas)
+- Desvio por item: calcula % acima ou abaixo da referência
+- Alerta Grupo A: destaca itens do Grupo A com desvio > 10%
+- Itens de outros bancos (CDHU, SICRO3, SIURB): `sem_referencia` por enquanto
 
-### Tabelas pendentes para implementação futura
-- **CDHU SP** — requer cadastro em `app.cdhu.sp.gov.br/boletim`
-- **SICRO3** — DNIT, obras rodoviárias
-- **SIURB INFRA** — Prefeitura de SP
+Seção 3 — Simulador:
+- Impostos automáticos por regime tributário (Simples / Lucro Presumido / Lucro Real)
+- BDI mínimo necessário: impostos + adm. central + lucro desejado
+- Margem disponível: BDI declarado vs mínimo, com interpretação em linguagem direta
+- Cenários de desconto: 0%, 2%, 5%, 8%, 10%, 15%
+- Ponto de equilíbrio: desconto máximo antes do prejuízo
 
-### Decisão MVP
-Usar SINAPI como única referência de comparação.  
-Itens de outros bancos (CDHU, SICRO3, SIURB) são comparados com SINAPI como proxy — marcados com alerta "referência aproximada".  
-Cobertura típica SINAPI em obras municipais paulistas: ~38% do valor.
+### Pendente
+- **Curva S:** requer extração de colunas S01–S16 por posição X (pdfplumber não preserva alinhamento de colunas)
+- **Tabelas CDHU, SICRO3, SIURB INFRA:** pendentes de acesso/cadastro
+- **ISS:** fixo em 5% por enquanto — no futuro, input do usuário por município
 
-### PDFs de teste disponíveis na raiz do projeto
+### PDFs de teste
 - **PanilhaOrcamentaria.pdf** — Cabreúva/SP, 93 itens, R$ 1.524.221,57
-  - Bancos: CDHU 60,8% | SINAPI 38,3% | SICRO3 0,9% | SIURB INFRA 0,1%
-  - BDI: 23,37% não desonerado
-  - Referência: SINAPI 03/26; SICRO3 01/26; CDHU 04/26; SIURB INFRA 01/26
-- **cronograma.pdf** — Cronograma físico financeiro da mesma obra
+- **cronograma.pdf** — cronograma físico financeiro da mesma obra
 
-### Seções planejadas do produto
-1. **Estrutural** — curva ABC, BDI, coerência cronograma, duplicatas
-2. **Referência** — comparação item a item com SINAPI (+ proxy para outros bancos)
-3. **Simulador** — decomposição BDI, lucro, ponto de equilíbrio, desconto
-
-### Como o extrator funciona
-- PDFs digitais: extração por texto com pdfplumber — custo zero
-- PDFs escaneados/imagem: extração via Claude API Vision — ~$0.20 por planilha
-- `detectar_e_extrair()` autodetecta o tipo e usa a abordagem correta
-- Páginas de audit trail (Adobe Acrobat Sign) são ignoradas automaticamente
-- `MODO_DESENVOLVIMENTO = True` em `extrator.py` exige confirmação antes de chamar API
+### Inputs do simulador (hardcodados em main_analisador.py)
+- `REGIME = "lucro_presumido"`
+- `ADM_CENTRAL_PCT = 4.0`
+- `LUCRO_DESEJADO_PCT = 8.0`
+- `DESONERADO = False`
