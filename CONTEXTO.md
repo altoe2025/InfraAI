@@ -403,3 +403,64 @@ Diretório: `analisador/` — módulos de análise e enriquecimento de dados, in
   * **CDHU** — requer cadastro em `app.cdhu.sp.gov.br/boletim` — verificar se gratuito
   * **SICRO3** — DNIT, obras rodoviárias
   * **SIURB INFRA** — Prefeitura de SP, obras municipais da capital
+
+---
+
+## Módulo Analisador — Estado atual (31/05/2026)
+
+### O que é
+Ferramenta independente do pipeline de órgãos. Analisa planilhas orçamentárias e cronogramas financeiros de obras públicas.  
+Entry point futuro: `main_analisador.py` (ainda não criado)  
+Pasta: `licitatech-intel/analisador/`
+
+### Arquivos implementados
+
+| Arquivo | Função principal | Status |
+|---|---|---|
+| `analisador/sinapi.py` | `buscar_preco_sinapi(codigo, desonerado=False)`, `buscar_por_descricao(texto)` | ✅ Pronto |
+| `analisador/extrator.py` | `detectar_e_extrair(caminho_pdf)` — extrai planilha PDF | ✅ Pronto |
+
+### Arquivos a construir
+
+| Arquivo | O que faz | Prioridade |
+|---|---|---|
+| `analisador/referencia.py` | Compara itens da planilha com SINAPI — desvio por item | 1 |
+| `analisador/estrutural.py` | Curva ABC, BDI, cronograma, duplicatas | 2 |
+| `analisador/simulador.py` | Decomposição BDI, lucro, desconto, ponto equilíbrio | 3 |
+| `main_analisador.py` | Entry point que orquestra tudo | 4 |
+
+### Tabelas de referência disponíveis
+- `data/sinapi/SINAPI_Referência_2026_04.xlsx` — SINAPI abril/2026 SP
+  - Aba CSD: sem desoneração (padrão)
+  - Aba CCD: com desoneração
+  - Cruzamento por descrição (códigos zerados na CSD/CCD — fórmulas sem cache)
+  - 10.378 composições disponíveis
+
+### Tabelas pendentes para implementação futura
+- **CDHU SP** — requer cadastro em `app.cdhu.sp.gov.br/boletim`
+- **SICRO3** — DNIT, obras rodoviárias
+- **SIURB INFRA** — Prefeitura de SP
+
+### Decisão MVP
+Usar SINAPI como única referência de comparação.  
+Itens de outros bancos (CDHU, SICRO3, SIURB) são comparados com SINAPI como proxy — marcados com alerta "referência aproximada".  
+Cobertura típica SINAPI em obras municipais paulistas: ~38% do valor.
+
+### PDFs de teste disponíveis na raiz do projeto
+- **PanilhaOrcamentaria.pdf** — Cabreúva/SP, 93 itens, R$ 1.524.221,57
+  - Bancos: CDHU 60,8% | SINAPI 38,3% | SICRO3 0,9% | SIURB INFRA 0,1%
+  - BDI: 23,37% não desonerado
+  - Referência: SINAPI 03/26; SICRO3 01/26; CDHU 04/26; SIURB INFRA 01/26
+- **cronograma.pdf** — Cronograma físico financeiro da mesma obra
+
+### Seções planejadas do produto
+1. **Estrutural** — curva ABC, BDI, coerência cronograma, duplicatas
+2. **Referência** — comparação item a item com SINAPI (+ proxy para outros bancos)
+3. **Simulador** — decomposição BDI, lucro, ponto de equilíbrio, desconto
+
+### Como o extrator funciona
+- PDFs digitais: extração por texto com pdfplumber — custo zero
+- PDFs escaneados/imagem: extração via Claude API Vision — ~$0.20 por planilha
+- `detectar_e_extrair()` autodetecta o tipo e usa a abordagem correta
+- Páginas de audit trail (Adobe Acrobat Sign) são ignoradas automaticamente
+- `MODO_DESENVOLVIMENTO = True` em `extrator.py` exige confirmação antes de chamar API
