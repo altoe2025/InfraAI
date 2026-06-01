@@ -355,6 +355,7 @@ Diretório: `analisador/` — módulos de análise e enriquecimento de dados, in
 | Arquivo | O que faz |
 |---|---|
 | `analisador/sinapi.py` | Consulta SINAPI SP — `buscar_preco_sinapi(codigo, desonerado=False)`, `buscar_por_descricao(texto, desonerado=False)`, `info_tabela()` |
+| `analisador/extrator.py` | Extrai planilha orçamentária de PDF — `detectar_e_extrair(caminho)` autodetecta se PDF tem texto (custo zero via pdfplumber) ou imagem (usa API Claude Vision ~$0.20) |
 
 ### Fonte de dados SINAPI
 
@@ -383,3 +384,12 @@ Diretório: `analisador/` — módulos de análise e enriquecimento de dados, in
 - **`drop_duplicates('descricao', keep='first')` na CSD/CCD antes do merge** — existem ~108 descrições duplicadas que causariam linhas extras no join.
 - **`header=8` na aba Analítico** → colunas ficam `Unnamed: 0..7`; usar `iloc` para selecionar por posição. Cabeçalhos das composições identificados por `Tipo Item == NaN` (col índice 2).
 - **`header=9` nas abas CSD/CCD** → linha 10 do Excel é o cabeçalho de estados.
+
+### Extrator de PDF
+
+- **PDFs digitais:** extração por texto com pdfplumber — custo zero
+- **PDFs escaneados/imagem:** extração via Claude API Vision — ~$0.20 por planilha
+- **`detectar_e_extrair()`** autodetecta o tipo: se pág 1 tiver > 100 chars de texto usa pdfplumber; caso contrário usa API
+- **Páginas de audit trail** (Adobe Acrobat Sign / "Final Audit Report") são ignoradas automaticamente
+- **`MODO_DESENVOLVIMENTO = True`** exige confirmação explícita (Enter) antes de chamar a API — evita gastos acidentais
+- Extração por texto: regex linha a linha com junção de linhas de continuação; bancos suportados: SINAPI, CDHU, SICRO3, SIURB INFRA, COMPOSIÇÃO
