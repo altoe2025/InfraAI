@@ -393,3 +393,13 @@ Diretório: `analisador/` — módulos de análise e enriquecimento de dados, in
 - **Páginas de audit trail** (Adobe Acrobat Sign / "Final Audit Report") são ignoradas automaticamente
 - **`MODO_DESENVOLVIMENTO = True`** exige confirmação explícita (Enter) antes de chamar a API — evita gastos acidentais
 - Extração por texto: regex linha a linha com junção de linhas de continuação; bancos suportados: SINAPI, CDHU, SICRO3, SIURB INFRA, COMPOSIÇÃO
+
+### Tabelas de referência de preços
+
+- **MVP usa apenas SINAPI SP** como referência de comparação
+- Itens de outros bancos (CDHU, SICRO3, SIURB INFRA) são comparados com SINAPI como proxy — marcados com alerta "referência aproximada"
+- Cobertura típica SINAPI em obras municipais paulistas: ~38% do valor
+- Tabelas pendentes para implementação futura:
+  * **CDHU** — requer cadastro em `app.cdhu.sp.gov.br/boletim` — verificar se gratuito
+  * **SICRO3** — DNIT, obras rodoviárias
+  * **SIURB INFRA** — Prefeitura de SP, obras municipais da capital
