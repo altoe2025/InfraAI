@@ -343,3 +343,43 @@ Ingestão: `scripts/ingerir_pncp.py`
 | `contratos.py` | `buscar_fornecedores_infra(cnpj)` | CNPJ do órgão | Top 5 fornecedores de infra |
 | `mercado.py` | `buscar_inteligencia_mercado(objeto_edital)` | Objeto do edital | Desconto mediano, faixa de descontos — consulta banco local `pncp_infra.db` |
 | `sancoes.py` | `buscar_sancoes(cnpj)` | CNPJ da empresa | Sanções no CEIS |
+
+---
+
+## Módulo Analisador
+
+Diretório: `analisador/` — módulos de análise e enriquecimento de dados, independentes dos collectors de coleta ao vivo.
+
+### Arquivos
+
+| Arquivo | O que faz |
+|---|---|
+| `analisador/sinapi.py` | Consulta SINAPI SP — `buscar_preco_sinapi(codigo, desonerado=False)`, `buscar_por_descricao(texto, desonerado=False)`, `info_tabela()` |
+
+### Fonte de dados SINAPI
+
+- **Arquivo:** `data/sinapi/SINAPI_Referência_2026_04.xlsx`
+- **Mês de referência:** 04/2026
+- **Total de composições:** 10.378
+
+### Estrutura das abas
+
+| Aba | Regime | Uso |
+|---|---|---|
+| `Analítico` | — | Códigos reais + descrições (única aba onde `Código da Composição` é legível — nas abas CSD/CCD o campo contém fórmulas sem cache e retorna `0`) |
+| `CSD` | Sem desoneração (padrão) | Preços por estado — SP na coluna índice 54 |
+| `CCD` | Com desoneração | Preços por estado — SP na coluna índice 54 (estrutura idêntica à CSD) |
+
+### Tabelas de referência
+
+- **Aba CSD:** composições sem desoneração (padrão)
+- **Aba CCD:** composições com desoneração
+- Ambas no mesmo arquivo, estrutura idêntica, SP na coluna índice 54
+- Cache duplo em memória — `_df_sinapi_sd` (CSD) e `_df_sinapi_cd` (CCD)
+
+### Decisões técnicas
+
+- **Cruzamento por descrição exata:** a coluna de código nas abas CSD/CCD retorna `0` (fórmulas sem cache de valor). O código real só é legível na aba `Analítico`. O join é feito por `descricao` (texto idêntico nas duas abas).
+- **`drop_duplicates('descricao', keep='first')` na CSD/CCD antes do merge** — existem ~108 descrições duplicadas que causariam linhas extras no join.
+- **`header=8` na aba Analítico** → colunas ficam `Unnamed: 0..7`; usar `iloc` para selecionar por posição. Cabeçalhos das composições identificados por `Tipo Item == NaN` (col índice 2).
+- **`header=9` nas abas CSD/CCD** → linha 10 do Excel é o cabeçalho de estados.
