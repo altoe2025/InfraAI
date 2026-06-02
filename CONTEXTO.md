@@ -149,6 +149,9 @@ Obtenha a chave em: `portaldatransparencia.gov.br/api-de-dados/cadastrar-email`
 | CNPJ | `51885242000140` |
 | Código IBGE | `3509502` |
 | IEG-M 2023 | C — Em Fase de Adequação |
+| Órgão de teste Módulo 2 | Prefeitura de Cabreúva/SP |
+| CNPJ Cabreúva | — |
+| Código IBGE Cabreúva | `3508405` |
 
 Configurado em `main.py`:
 ```python
@@ -459,3 +462,4 @@ Seção 3 — Simulador:
 - `ADM_CENTRAL_PCT = 4.0`
 - `LUCRO_DESEJADO_PCT = 8.0`
 - `DESONERADO = False`
+- `CODIGO_IBGE = "3508405"`  — Cabreúva/SP (corrigido; `3508207` era Buritizal)

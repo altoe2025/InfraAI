@@ -226,22 +226,27 @@ def ingerir_janela(
     modalidade: int,
     data_inicio: str,
     data_fim: str,
+    modo: str = "amostra",
 ) -> int:
     resp1 = buscar_pagina(modalidade, data_inicio, data_fim, 1)
     if not resp1["itens"]:
         return 0
 
     total_paginas = resp1["total_paginas"]
+    todos = list(resp1["itens"])
 
-    def fetch(pagina: int) -> list:
-        if pagina == 1:
-            return resp1["itens"]
-        return buscar_pagina(modalidade, data_inicio, data_fim, pagina)["itens"]
-
-    todos = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for resultado in pool.map(fetch, range(1, total_paginas + 1)):
-            todos.extend(resultado)
+    if modo == "completo":
+        for pagina in range(2, total_paginas + 1):
+            time.sleep(1)
+            todos.extend(buscar_pagina(modalidade, data_inicio, data_fim, pagina)["itens"])
+    else:
+        def fetch(pagina: int) -> list:
+            if pagina == 1:
+                return resp1["itens"]
+            return buscar_pagina(modalidade, data_inicio, data_fim, pagina)["itens"]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for resultado in pool.map(fetch, range(2, total_paginas + 1)):
+                todos.extend(resultado)
 
     infra = []
     for item in todos:
@@ -378,22 +383,27 @@ def ingerir_contratos_janela(
     data_inicio: str,
     data_fim: str,
     mapa_municipios: dict[str, str],
+    modo: str = "amostra",
 ) -> int:
     resp1 = buscar_pagina_contratos(modalidade, data_inicio, data_fim, 1)
     if not resp1["itens"]:
         return 0
 
     total_paginas = resp1["total_paginas"]
+    todos = list(resp1["itens"])
 
-    def fetch(pagina: int) -> list:
-        if pagina == 1:
-            return resp1["itens"]
-        return buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"]
-
-    todos = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for resultado in pool.map(fetch, range(1, total_paginas + 1)):
-            todos.extend(resultado)
+    if modo == "completo":
+        for pagina in range(2, total_paginas + 1):
+            time.sleep(1)
+            todos.extend(buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"])
+    else:
+        def fetch(pagina: int) -> list:
+            if pagina == 1:
+                return resp1["itens"]
+            return buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for resultado in pool.map(fetch, range(2, total_paginas + 1)):
+                todos.extend(resultado)
 
     inseridos = 0
     cursor = conn.cursor()
@@ -534,10 +544,10 @@ def ingerir_janela_amostra(
 def main(modo: str = "amostra"):
     conn = init_db()
     mapa_municipios = carregar_municipios_sp()
-    print(f"Banco inicializado: {DB_PATH}")
-    print(f"Municípios SP carregados: {len(mapa_municipios)}")
-    print(f"Modo: {modo}")
-    print()
+    print(f"Banco inicializado: {DB_PATH}", flush=True)
+    print(f"Municípios SP carregados: {len(mapa_municipios)}", flush=True)
+    print(f"Modo: {modo}", flush=True)
+    print(flush=True)
 
     t_geral = time.time()
 
@@ -548,20 +558,20 @@ def main(modo: str = "amostra"):
         # --- Contratações (editais) ---
         total_brutos = 0
         total_contratacoes = 0
-        print("=== CONTRATAÇÕES — Modalidade 4 (amostra: 5 páginas / últimos 365 dias) ===")
+        print("=== CONTRATAÇÕES — Modalidade 4 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
         t0 = time.time()
         brutos, inseridos = ingerir_janela_amostra(conn, 4, data_ini, data_fim)
         elapsed = time.time() - t0
         total_brutos += brutos
         total_contratacoes += inseridos
-        print(f"  {data_ini[:4]}-{data_fim[:4]}  {brutos:>5} brutos  {inseridos:>5} infra  ({elapsed:.1f}s)")
+        print(f"  {data_ini[:4]}-{data_fim[:4]}  {brutos:>5} brutos  {inseridos:>5} infra  ({elapsed:.1f}s)", flush=True)
 
         # --- Contratos (resultado com vencedor) ---
         total_contratos = 0
-        print()
-        print("Aguardando 30s antes de iniciar contratos (rate limit)...")
+        print(flush=True)
+        print("Aguardando 30s antes de iniciar contratos (rate limit)...", flush=True)
         time.sleep(30)
-        print("=== CONTRATOS — Modalidades 4 e 6 (amostra: 5 páginas / últimos 365 dias) ===")
+        print("=== CONTRATOS — Modalidades 4 e 6 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
         for modalidade in [4, 6]:
             t0 = time.time()
             brutos_c, inseridos_c = ingerir_contratos_janela_amostra(
@@ -569,66 +579,74 @@ def main(modo: str = "amostra"):
             )
             elapsed = time.time() - t0
             total_contratos += inseridos_c
-            print(f"  Modalidade {modalidade}  {brutos_c:>5} brutos  {inseridos_c:>5} infra  ({elapsed:.1f}s)")
+            print(f"  Modalidade {modalidade}  {brutos_c:>5} brutos  {inseridos_c:>5} infra  ({elapsed:.1f}s)", flush=True)
 
         elapsed_total = time.time() - t_geral
-        print()
-        print(f"Contratações inseridas/atualizadas: {total_contratacoes}")
-        print(f"Contratos inseridos/atualizados:    {total_contratos}")
-        print(f"Tempo total: {elapsed_total:.1f}s")
-        print()
-        print(f"Modo amostra: {total_brutos} editais brutos, {total_contratacoes} de infra em contratacoes_infra.")
-        print("Estimativa modo completo: ~25.000 contratos de infraestrutura disponiveis")
-        print("(modalidade 4: ~3.900 | modalidade 6: ~21.000 -- baseado em 26,9% de taxa de infra)")
+        print(flush=True)
+        print(f"Contratações inseridas/atualizadas: {total_contratacoes}", flush=True)
+        print(f"Contratos inseridos/atualizados:    {total_contratos}", flush=True)
+        print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
+        print(flush=True)
+        print(f"Modo amostra: {total_brutos} editais brutos, {total_contratacoes} de infra em contratacoes_infra.", flush=True)
+        print("Estimativa modo completo: ~25.000 contratos de infraestrutura disponiveis", flush=True)
+        print("(modalidade 4: ~3.900 | modalidade 6: ~21.000 -- baseado em 26,9% de taxa de infra)", flush=True)
 
     else:  # completo
         janelas = _janelas_completo()
 
         # --- Contratações ---
         total_contratacoes = 0
-        print("=== CONTRATAÇÕES ===")
+        print("=== CONTRATAÇÕES ===", flush=True)
         for modalidade in [4, 6]:
             total_mod = 0
-            print(f"  Modalidade {modalidade}:")
-            for data_ini, data_fim in janelas:
+            print(f"  Modalidade {modalidade}:", flush=True)
+            for idx, (data_ini, data_fim) in enumerate(janelas):
+                if idx > 0:
+                    print(f"    Aguardando 60s antes da próxima janela...", flush=True)
+                    time.sleep(60)
                 t0 = time.time()
-                inseridos = ingerir_janela(conn, modalidade, data_ini, data_fim)
+                inseridos = ingerir_janela(conn, modalidade, data_ini, data_fim, modo=modo)
                 elapsed = time.time() - t0
                 total_mod          += inseridos
                 total_contratacoes += inseridos
-                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)")
-            print(f"    Subtotal: {total_mod}")
-        print()
+                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
+            print(f"    Subtotal: {total_mod}", flush=True)
+        print(flush=True)
 
         # --- Contratos ---
         total_contratos = 0
-        print("=== CONTRATOS ===")
+        print("=== CONTRATOS ===", flush=True)
         for modalidade in [4, 6]:
             total_mod = 0
-            print(f"  Modalidade {modalidade}:")
-            for data_ini, data_fim in janelas:
+            print(f"  Modalidade {modalidade}:", flush=True)
+            for idx, (data_ini, data_fim) in enumerate(janelas):
+                if idx > 0:
+                    print(f"    Aguardando 60s antes da próxima janela...", flush=True)
+                    time.sleep(60)
                 t0 = time.time()
                 inseridos = ingerir_contratos_janela(
-                    conn, modalidade, data_ini, data_fim, mapa_municipios
+                    conn, modalidade, data_ini, data_fim, mapa_municipios, modo=modo
                 )
                 elapsed = time.time() - t0
                 total_mod       += inseridos
                 total_contratos += inseridos
-                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)")
-            print(f"    Subtotal: {total_mod}")
-        print()
+                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
+            print(f"    Subtotal: {total_mod}", flush=True)
+        print(flush=True)
 
         elapsed_total = time.time() - t_geral
-        print(f"Contratações total: {total_contratacoes}")
-        print(f"Contratos total:    {total_contratos}")
-        print(f"Tempo total: {elapsed_total:.1f}s")
+        print(f"Contratações total: {total_contratacoes}", flush=True)
+        print(f"Contratos total:    {total_contratos}", flush=True)
+        print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
 
         if total_contratos < 100:
-            print()
-            print("ATENCAO: menos de 100 contratos inseridos -- provavel instabilidade do PNCP.")
+            print(flush=True)
+            print("ATENCAO: menos de 100 contratos inseridos -- provavel instabilidade do PNCP.", flush=True)
 
     conn.close()
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    modo = sys.argv[1] if len(sys.argv) > 1 else "amostra"
+    main(modo)
