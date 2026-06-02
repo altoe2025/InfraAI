@@ -260,24 +260,40 @@ def main():
     if not mercado:
         print("\nDados indisponíveis — rode scripts/ingerir_pncp.py para popular o banco local.")
     else:
-        sp = mercado["sp_completo"]
-        meso = mercado["mesorregiao"]
+        sp      = mercado["sp_completo"]
+        meso    = mercado.get("mesorregiao")
+        por_ano = mercado.get("por_ano", [])
+        ranking = mercado.get("mesorregiao_ranking", [])
 
+        # [SP — ESTADO COMPLETO] -------------------------------------------
         print()
         print("[SP — ESTADO COMPLETO]")
         print(f"Categoria         : {mercado['categoria']}")
-        print(f"Contratos         : {sp['total_contratos']}")
+        print(f"Contratos válidos : {sp['total_contratos']}")
         print(f"Desconto mediano  : {_p(sp['desconto_mediano_pct'])}")
         print(f"Faixa comum       : {_p(sp['desconto_p25_pct'])} a {_p(sp['desconto_p75_pct'])}  (P25 a P75)")
         print(f"Min / Max         : {_p(sp['menor_desconto_pct'])} / {_p(sp['maior_desconto_pct'])}")
 
+        if por_ano:
+            print()
+            print("Evolução anual:")
+            for entry in por_ano:
+                print(f"  {entry['ano']}: {entry['total']:>3} contratos | mediana {_p(entry['desconto_mediano'])}")
+
+        if ranking:
+            print()
+            print("Top mesorregiões:")
+            for i, entry in enumerate(ranking, 1):
+                print(f"  {i}. {entry['mesorregiao']:<35} — {entry['total']:>3} contratos | mediana {_p(entry['desconto_mediano'])}")
+
+        # [MESORREGIÃO] ----------------------------------------------------
         print()
         if meso is None:
             print("[MESORREGIÃO]")
             print("Dados insuficientes para esta mesorregião.")
         else:
             print(f"[MESORREGIÃO — {meso['nome'].upper()}]")
-            print(f"Contratos         : {meso['total_contratos']}")
+            print(f"Contratos válidos : {meso['total_contratos']}")
             print(f"Desconto mediano  : {_p(meso['desconto_mediano_pct'])}")
             print(f"Faixa comum       : {_p(meso['desconto_p25_pct'])} a {_p(meso['desconto_p75_pct'])}  (P25 a P75)")
             print(f"Min / Max         : {_p(meso['menor_desconto_pct'])} / {_p(meso['maior_desconto_pct'])}")
