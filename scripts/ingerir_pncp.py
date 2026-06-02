@@ -79,7 +79,7 @@ def buscar_vencedor(
                     "pagina":      pagina,
                     "tamanhoPagina": 50,
                 },
-                timeout=10,
+                timeout=20,
             )
             if r.status_code != 200 or not r.text.strip():
                 break
@@ -209,14 +209,22 @@ def processar_item(item: dict) -> dict | None:
 
 def _enriquecer_vencedores(itens_infra: list[dict]) -> list[dict]:
     """Busca o vencedor de cada item sequencialmente com sleep entre chamadas."""
-    for item in itens_infra:
-        nome, cnpj = buscar_vencedor(
-            item.get("orgao_cnpj"),
-            item.get("numero_controle"),
-            item.get("data_publicacao") or "",
-        )
-        item["vencedor_nome"] = nome
-        item["vencedor_cnpj"] = cnpj
+    total = len(itens_infra)
+    for i, item in enumerate(itens_infra, 1):
+        try:
+            nome, cnpj = buscar_vencedor(
+                item.get("orgao_cnpj"),
+                item.get("numero_controle"),
+                item.get("data_publicacao") or "",
+            )
+            item["vencedor_nome"] = nome
+            item["vencedor_cnpj"] = cnpj
+        except Exception as e:
+            item["vencedor_nome"] = None
+            item["vencedor_cnpj"] = None
+            print(f"  [WARN] vencedor erro item {i}/{total}: {e}", flush=True)
+        if i % 50 == 0 or i == total:
+            print(f"  enriquecendo vencedores: {i}/{total}", flush=True)
         time.sleep(0.5)
     return itens_infra
 
@@ -236,9 +244,67 @@ def ingerir_janela(
     todos = list(resp1["itens"])
 
     if modo == "completo":
-        for pagina in range(2, total_paginas + 1):
-            time.sleep(1)
-            todos.extend(buscar_pagina(modalidade, data_inicio, data_fim, pagina)["itens"])
+        infra_count = sum(1 for i in resp1["itens"] if (p := processar_item(i)) and p.get("categoria"))
+        try:
+            for pagina in range(2, total_paginas + 1):
+                time.sleep(1)
+                novos = buscar_pagina(modalidade, data_inicio, data_fim, pagina)["itens"]
+                todos.extend(novos)
+                infra_count += sum(1 for i in novos if (p := processar_item(i)) and p.get("categoria"))
+                print(f"  pág {pagina}/{total_paginas} — ~{infra_count} infra coletados", flush=True)
+                # commit parcial a cada página para não perder progresso
+                infra_pag = [p for i in novos if (p := processar_item(i)) and p.get("categoria")]
+                if infra_pag:
+                    cursor = conn.cursor()
+                    for processado in infra_pag:
+                        cursor.execute(
+                            """
+                            INSERT OR REPLACE INTO contratacoes_infra (
+                                numero_controle, objeto, categoria, municipio_nome, codigo_ibge,
+                                uf, orgao_cnpj, orgao_nome, valor_estimado, valor_homologado,
+                                desconto_pct, modalidade, data_publicacao, ingerido_em,
+                                vencedor_nome, vencedor_cnpj
+                            ) VALUES (
+                                :numero_controle, :objeto, :categoria, :municipio_nome, :codigo_ibge,
+                                :uf, :orgao_cnpj, :orgao_nome, :valor_estimado, :valor_homologado,
+                                :desconto_pct, :modalidade, :data_publicacao, :ingerido_em,
+                                :vencedor_nome, :vencedor_cnpj
+                            )
+                            """,
+                            processado,
+                        )
+                    conn.commit()
+                    print(f"  commit pág {pagina} — {len(infra_pag)} registros salvos", flush=True)
+        except KeyboardInterrupt:
+            conn.commit()
+            count = conn.execute("SELECT COUNT(*) FROM contratacoes_infra").fetchone()[0]
+            print(f"\n[INTERROMPIDO] ingerir_janela — {count} registros salvos no banco.", flush=True)
+            raise
+        # no modo completo o INSERT já foi feito por página acima; só processa pág 1
+        infra_pag1 = [p for i in resp1["itens"] if (p := processar_item(i)) and p.get("categoria")]
+        infra_pag1 = _enriquecer_vencedores(infra_pag1)
+        inseridos = 0
+        cursor = conn.cursor()
+        for processado in infra_pag1:
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO contratacoes_infra (
+                    numero_controle, objeto, categoria, municipio_nome, codigo_ibge,
+                    uf, orgao_cnpj, orgao_nome, valor_estimado, valor_homologado,
+                    desconto_pct, modalidade, data_publicacao, ingerido_em,
+                    vencedor_nome, vencedor_cnpj
+                ) VALUES (
+                    :numero_controle, :objeto, :categoria, :municipio_nome, :codigo_ibge,
+                    :uf, :orgao_cnpj, :orgao_nome, :valor_estimado, :valor_homologado,
+                    :desconto_pct, :modalidade, :data_publicacao, :ingerido_em,
+                    :vencedor_nome, :vencedor_cnpj
+                )
+                """,
+                processado,
+            )
+            inseridos += 1
+        conn.commit()
+        return infra_count
     else:
         def fetch(pagina: int) -> list:
             if pagina == 1:
@@ -254,7 +320,13 @@ def ingerir_janela(
         if processado and processado.get("categoria"):
             infra.append(processado)
 
-    infra = _enriquecer_vencedores(infra)
+    try:
+        infra = _enriquecer_vencedores(infra)
+    except KeyboardInterrupt:
+        conn.commit()
+        count = conn.execute("SELECT COUNT(*) FROM contratacoes_infra").fetchone()[0]
+        print(f"\n[INTERROMPIDO] enriquecimento — {count} registros salvos no banco.", flush=True)
+        raise
 
     inseridos = 0
     cursor = conn.cursor()
@@ -392,42 +464,62 @@ def ingerir_contratos_janela(
     total_paginas = resp1["total_paginas"]
     todos = list(resp1["itens"])
 
+    inseridos = 0
+    cursor = conn.cursor()
+
+    def _inserir_pagina(itens: list) -> int:
+        count = 0
+        for item in itens:
+            processado = processar_contrato(item, mapa_municipios)
+            if not processado:
+                continue
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO contratos_infra (
+                    numero_controle, objeto, categoria, municipio_nome, codigo_ibge,
+                    mesorregiao, uf, orgao_cnpj, orgao_nome,
+                    vencedor_nome, vencedor_cnpj, valor_inicial, data_assinatura, ingerido_em
+                ) VALUES (
+                    :numero_controle, :objeto, :categoria, :municipio_nome, :codigo_ibge,
+                    :mesorregiao, :uf, :orgao_cnpj, :orgao_nome,
+                    :vencedor_nome, :vencedor_cnpj, :valor_inicial, :data_assinatura, :ingerido_em
+                )
+                """,
+                processado,
+            )
+            count += 1
+        return count
+
+    # processa a página 1 já carregada
+    inseridos += _inserir_pagina(resp1["itens"])
+    conn.commit()
+    print(f"  pág 1/{total_paginas} — {inseridos} registros salvos", flush=True)
+
     if modo == "completo":
-        for pagina in range(2, total_paginas + 1):
-            time.sleep(1)
-            todos.extend(buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"])
+        try:
+            for pagina in range(2, total_paginas + 1):
+                time.sleep(1)
+                itens = buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"]
+                n = _inserir_pagina(itens)
+                inseridos += n
+                conn.commit()
+                print(f"  pág {pagina}/{total_paginas} — {n} salvos | total={inseridos}", flush=True)
+        except KeyboardInterrupt:
+            conn.commit()
+            count = conn.execute("SELECT COUNT(*) FROM contratos_infra").fetchone()[0]
+            print(f"\n[INTERROMPIDO] ingerir_contratos_janela — {count} registros salvos no banco.", flush=True)
+            raise
     else:
         def fetch(pagina: int) -> list:
             if pagina == 1:
-                return resp1["itens"]
+                return []  # já processada acima
             return buscar_pagina_contratos(modalidade, data_inicio, data_fim, pagina)["itens"]
         with ThreadPoolExecutor(max_workers=5) as pool:
             for resultado in pool.map(fetch, range(2, total_paginas + 1)):
-                todos.extend(resultado)
+                if resultado:
+                    inseridos += _inserir_pagina(resultado)
+        conn.commit()
 
-    inseridos = 0
-    cursor = conn.cursor()
-    for item in todos:
-        processado = processar_contrato(item, mapa_municipios)
-        if not processado:
-            continue
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO contratos_infra (
-                numero_controle, objeto, categoria, municipio_nome, codigo_ibge,
-                mesorregiao, uf, orgao_cnpj, orgao_nome,
-                vencedor_nome, vencedor_cnpj, valor_inicial, data_assinatura, ingerido_em
-            ) VALUES (
-                :numero_controle, :objeto, :categoria, :municipio_nome, :codigo_ibge,
-                :mesorregiao, :uf, :orgao_cnpj, :orgao_nome,
-                :vencedor_nome, :vencedor_cnpj, :valor_inicial, :data_assinatura, :ingerido_em
-            )
-            """,
-            processado,
-        )
-        inseridos += 1
-
-    conn.commit()
     return inseridos
 
 
@@ -551,99 +643,118 @@ def main(modo: str = "amostra"):
 
     t_geral = time.time()
 
-    if modo == "amostra":
-        janelas = _janela_amostra()
-        data_ini, data_fim = janelas[0]
+    try:
+        if modo == "amostra":
+            janelas = _janela_amostra()
+            data_ini, data_fim = janelas[0]
 
-        # --- Contratações (editais) ---
-        total_brutos = 0
-        total_contratacoes = 0
-        print("=== CONTRATAÇÕES — Modalidade 4 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
-        t0 = time.time()
-        brutos, inseridos = ingerir_janela_amostra(conn, 4, data_ini, data_fim)
-        elapsed = time.time() - t0
-        total_brutos += brutos
-        total_contratacoes += inseridos
-        print(f"  {data_ini[:4]}-{data_fim[:4]}  {brutos:>5} brutos  {inseridos:>5} infra  ({elapsed:.1f}s)", flush=True)
-
-        # --- Contratos (resultado com vencedor) ---
-        total_contratos = 0
-        print(flush=True)
-        print("Aguardando 30s antes de iniciar contratos (rate limit)...", flush=True)
-        time.sleep(30)
-        print("=== CONTRATOS — Modalidades 4 e 6 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
-        for modalidade in [4, 6]:
+            # --- Contratações (editais) ---
+            total_brutos = 0
+            total_contratacoes = 0
+            print("=== CONTRATAÇÕES — Modalidade 4 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
             t0 = time.time()
-            brutos_c, inseridos_c = ingerir_contratos_janela_amostra(
-                conn, modalidade, data_ini, data_fim, mapa_municipios, max_paginas=2
-            )
+            brutos, inseridos = ingerir_janela_amostra(conn, 4, data_ini, data_fim)
             elapsed = time.time() - t0
-            total_contratos += inseridos_c
-            print(f"  Modalidade {modalidade}  {brutos_c:>5} brutos  {inseridos_c:>5} infra  ({elapsed:.1f}s)", flush=True)
+            total_brutos += brutos
+            total_contratacoes += inseridos
+            print(f"  {data_ini[:4]}-{data_fim[:4]}  {brutos:>5} brutos  {inseridos:>5} infra  ({elapsed:.1f}s)", flush=True)
 
-        elapsed_total = time.time() - t_geral
-        print(flush=True)
-        print(f"Contratações inseridas/atualizadas: {total_contratacoes}", flush=True)
-        print(f"Contratos inseridos/atualizados:    {total_contratos}", flush=True)
-        print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
-        print(flush=True)
-        print(f"Modo amostra: {total_brutos} editais brutos, {total_contratacoes} de infra em contratacoes_infra.", flush=True)
-        print("Estimativa modo completo: ~25.000 contratos de infraestrutura disponiveis", flush=True)
-        print("(modalidade 4: ~3.900 | modalidade 6: ~21.000 -- baseado em 26,9% de taxa de infra)", flush=True)
-
-    else:  # completo
-        janelas = _janelas_completo()
-
-        # --- Contratações ---
-        total_contratacoes = 0
-        print("=== CONTRATAÇÕES ===", flush=True)
-        for modalidade in [4, 6]:
-            total_mod = 0
-            print(f"  Modalidade {modalidade}:", flush=True)
-            for idx, (data_ini, data_fim) in enumerate(janelas):
-                if idx > 0:
-                    print(f"    Aguardando 60s antes da próxima janela...", flush=True)
-                    time.sleep(60)
+            # --- Contratos (resultado com vencedor) ---
+            total_contratos = 0
+            print(flush=True)
+            print("Aguardando 30s antes de iniciar contratos (rate limit)...", flush=True)
+            time.sleep(30)
+            print("=== CONTRATOS — Modalidades 4 e 6 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
+            for modalidade in [4, 6]:
                 t0 = time.time()
-                inseridos = ingerir_janela(conn, modalidade, data_ini, data_fim, modo=modo)
-                elapsed = time.time() - t0
-                total_mod          += inseridos
-                total_contratacoes += inseridos
-                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
-            print(f"    Subtotal: {total_mod}", flush=True)
-        print(flush=True)
-
-        # --- Contratos ---
-        total_contratos = 0
-        print("=== CONTRATOS ===", flush=True)
-        for modalidade in [4, 6]:
-            total_mod = 0
-            print(f"  Modalidade {modalidade}:", flush=True)
-            for idx, (data_ini, data_fim) in enumerate(janelas):
-                if idx > 0:
-                    print(f"    Aguardando 60s antes da próxima janela...", flush=True)
-                    time.sleep(60)
-                t0 = time.time()
-                inseridos = ingerir_contratos_janela(
-                    conn, modalidade, data_ini, data_fim, mapa_municipios, modo=modo
+                brutos_c, inseridos_c = ingerir_contratos_janela_amostra(
+                    conn, modalidade, data_ini, data_fim, mapa_municipios, max_paginas=2
                 )
                 elapsed = time.time() - t0
-                total_mod       += inseridos
-                total_contratos += inseridos
-                print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
-            print(f"    Subtotal: {total_mod}", flush=True)
-        print(flush=True)
+                total_contratos += inseridos_c
+                print(f"  Modalidade {modalidade}  {brutos_c:>5} brutos  {inseridos_c:>5} infra  ({elapsed:.1f}s)", flush=True)
 
-        elapsed_total = time.time() - t_geral
-        print(f"Contratações total: {total_contratacoes}", flush=True)
-        print(f"Contratos total:    {total_contratos}", flush=True)
-        print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
-
-        if total_contratos < 100:
+            elapsed_total = time.time() - t_geral
             print(flush=True)
-            print("ATENCAO: menos de 100 contratos inseridos -- provavel instabilidade do PNCP.", flush=True)
+            print(f"Contratações inseridas/atualizadas: {total_contratacoes}", flush=True)
+            print(f"Contratos inseridos/atualizados:    {total_contratos}", flush=True)
+            print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
+            print(flush=True)
+            print(f"Modo amostra: {total_brutos} editais brutos, {total_contratacoes} de infra em contratacoes_infra.", flush=True)
+            print("Estimativa modo completo: ~25.000 contratos de infraestrutura disponiveis", flush=True)
+            print("(modalidade 4: ~3.900 | modalidade 6: ~21.000 -- baseado em 26,9% de taxa de infra)", flush=True)
 
-    conn.close()
+        else:  # completo
+            janelas = _janelas_completo()
+
+            # --- Contratações ---
+            total_contratacoes = 0
+            print("=== CONTRATAÇÕES ===", flush=True)
+            for modalidade in [4, 6]:
+                total_mod = 0
+                print(f"  Modalidade {modalidade}:", flush=True)
+                for idx, (data_ini, data_fim) in enumerate(janelas):
+                    if idx > 0:
+                        print(f"    Aguardando 60s antes da próxima janela...", flush=True)
+                        time.sleep(15)
+                    t0 = time.time()
+                    inseridos = ingerir_janela(conn, modalidade, data_ini, data_fim, modo=modo)
+                    elapsed = time.time() - t0
+                    total_mod          += inseridos
+                    total_contratacoes += inseridos
+                    print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
+                    # commit de segurança entre janelas
+                    conn.commit()
+                    print(f"    [commit] banco salvo após janela {data_ini[:4]}", flush=True)
+                print(f"    Subtotal: {total_mod}", flush=True)
+            print(flush=True)
+
+            # --- Contratos ---
+            total_contratos = 0
+            print("=== CONTRATOS ===", flush=True)
+            for modalidade in [4, 6]:
+                total_mod = 0
+                print(f"  Modalidade {modalidade}:", flush=True)
+                for idx, (data_ini, data_fim) in enumerate(janelas):
+                    if idx > 0:
+                        print(f"    Aguardando 60s antes da próxima janela...", flush=True)
+                        time.sleep(15)
+                    t0 = time.time()
+                    inseridos = ingerir_contratos_janela(
+                        conn, modalidade, data_ini, data_fim, mapa_municipios, modo=modo
+                    )
+                    elapsed = time.time() - t0
+                    total_mod       += inseridos
+                    total_contratos += inseridos
+                    print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
+                    # commit de segurança entre janelas
+                    conn.commit()
+                    print(f"    [commit] banco salvo após janela {data_ini[:4]}", flush=True)
+                print(f"    Subtotal: {total_mod}", flush=True)
+            print(flush=True)
+
+            elapsed_total = time.time() - t_geral
+            print(f"Contratações total: {total_contratacoes}", flush=True)
+            print(f"Contratos total:    {total_contratos}", flush=True)
+            print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
+
+            if total_contratos < 100:
+                print(flush=True)
+                print("ATENCAO: menos de 100 contratos inseridos -- provavel instabilidade do PNCP.", flush=True)
+
+    except KeyboardInterrupt:
+        conn.commit()
+        c_cont = conn.execute("SELECT COUNT(*) FROM contratacoes_infra").fetchone()[0]
+        c_contr = conn.execute("SELECT COUNT(*) FROM contratos_infra").fetchone()[0]
+        elapsed_total = time.time() - t_geral
+        print(flush=True)
+        print("[INTERROMPIDO] Ctrl+C detectado — banco salvo.", flush=True)
+        print(f"  contratacoes_infra: {c_cont} registros", flush=True)
+        print(f"  contratos_infra:    {c_contr} registros", flush=True)
+        print(f"  Tempo decorrido: {elapsed_total:.1f}s", flush=True)
+
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
