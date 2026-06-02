@@ -479,6 +479,15 @@ Seção 3 — Simulador:
 - `contratacoes_infra`: **1.913 registros salvos**
 - `contratos_infra`: vazio
 
+### Coluna desconto_valido
+Adicionada via `scripts/limpar_banco.py` — faixa válida: **0% a 35%**
+- Válidos: ~1.682 (86,3%)
+- Inválidos: ~231 (negativos + acima de 35%)
+
+Scripts de tratamento disponíveis:
+- `scripts/limpar_banco.py` — marca `desconto_valido` (0 ou 1)
+- `scripts/tratar_dados.py` — classificação completa (`desconto_flag`) + `mesorregiao` + `ano_publicacao`
+
 ### Janelas processadas
 | Janela | Status | Registros |
 |---|---|---|
@@ -495,3 +504,45 @@ Seção 3 — Simulador:
 ### Próximo passo
 - Repensar estratégia de ingestão para Mod.6 e re-ingestão da Mod.4 2025
 - Opções: sleep mais longo entre páginas, janelas menores, VPS dedicada
+
+---
+
+## Inteligência de mercado
+
+### Função `buscar_inteligencia_mercado()` — `collectors/mercado.py`
+
+Consulta o banco local `pncp_infra.db` e retorna análise estatística de descontos
+para uma categoria de obra em SP.
+
+**Filtro aplicado:** somente registros com `desconto_valido = 1` entram nas métricas.
+Fallback automático se a coluna não existir: usa `desconto_pct BETWEEN 0 AND 35`.
+
+**Retorno:**
+```python
+{
+    "categoria":   str,          # categoria detectada pelo objeto do edital
+    "sp_completo": {             # métricas para SP inteiro
+        "total_contratos":      int,
+        "desconto_mediano_pct": float,
+        "desconto_p25_pct":     float,
+        "desconto_p75_pct":     float,
+        "menor_desconto_pct":   float,
+        "maior_desconto_pct":   float,
+    },
+    "mesorregiao": { ... } | None,   # mesmas métricas, filtrado pela mesorregião do IBGE informado
+    "por_ano": [
+        {"ano": int, "total": int, "desconto_mediano": float},
+        ...
+    ],
+    "mesorregiao_ranking": [         # top 5 mesorregiões por volume
+        {"mesorregiao": str, "total": int, "desconto_mediano": float},
+        ...
+    ],
+}
+```
+
+**Exibição no relatório:** Seção 4 do `main_analisador.py` imprime:
+- SP completo: mediana, faixa P25–P75, min/max
+- Evolução anual: mediana por ano (bloco omitido se vazio)
+- Top 5 mesorregiões por volume (bloco omitido se vazio)
+- Mesorregião do município analisado: mesmas métricas do SP completo
