@@ -122,17 +122,55 @@ def buscar_inteligencia_mercado(
             print("Banco local vazio. Rode scripts/ingerir_pncp.py primeiro.")
             return None
 
+        # Verifica se coluna desconto_valido existe
+        colunas = {r[1] for r in conn.execute("PRAGMA table_info(contratacoes_infra)")}
+        filtro_valido = "AND desconto_valido = 1" if "desconto_valido" in colunas else "AND desconto_pct >= 0 AND desconto_pct <= 35"
+
         rows = conn.execute(
             f"""
-            SELECT desconto_pct, codigo_ibge
+            SELECT desconto_pct, codigo_ibge, ano_publicacao, mesorregiao
             FROM contratacoes_infra
             WHERE categoria IN ({placeholders})
               AND uf = ?
               AND data_publicacao >= ?
               AND desconto_pct IS NOT NULL
+              {filtro_valido}
             """,
             (*keywords, uf, data_corte),
         ).fetchall()
+
+        # Por ano (uma linha por contrato, agrupamos em Python)
+        rows_por_ano = conn.execute(
+            f"""
+            SELECT ano_publicacao, desconto_pct
+            FROM contratacoes_infra
+            WHERE categoria IN ({placeholders})
+              AND uf = ?
+              AND data_publicacao >= ?
+              AND desconto_pct IS NOT NULL
+              AND ano_publicacao IS NOT NULL
+              {filtro_valido}
+            ORDER BY ano_publicacao, desconto_pct
+            """,
+            (*keywords, uf, data_corte),
+        ).fetchall()
+
+        # Top mesorregiões por volume (uma linha por contrato, agrupamos em Python)
+        rows_meso_ranking = conn.execute(
+            f"""
+            SELECT mesorregiao, desconto_pct
+            FROM contratacoes_infra
+            WHERE categoria IN ({placeholders})
+              AND uf = ?
+              AND data_publicacao >= ?
+              AND desconto_pct IS NOT NULL
+              AND mesorregiao IS NOT NULL
+              {filtro_valido}
+            ORDER BY mesorregiao, desconto_pct
+            """,
+            (*keywords, uf, data_corte),
+        ).fetchall()
+
     finally:
         conn.close()
 
@@ -140,17 +178,49 @@ def buscar_inteligencia_mercado(
         return None
 
     # ── Métricas SP completo ────────────────────────────────────────────────
-    descontos_sp   = [r[0] for r in rows if r[0] >= 0]
-    sp_metricas    = _metricas(descontos_sp, len(rows))
+    descontos_sp = [r[0] for r in rows]
+    sp_metricas  = _metricas(descontos_sp, len(rows))
 
-    # ── Métricas mesorregião ────────────────────────────────────────────────
+    # ── Por ano ─────────────────────────────────────────────────────────────
+    anos: dict[int, list[float]] = {}
+    for ano, desc_pct in rows_por_ano:
+        if ano:
+            anos.setdefault(ano, []).append(desc_pct)
+    por_ano = [
+        {
+            "ano":              ano,
+            "total":            len(descs),
+            "desconto_mediano": round(_percentil(sorted(descs), 50), 2),
+        }
+        for ano, descs in sorted(anos.items())
+    ]
+
+    # ── Ranking de mesorregiões ──────────────────────────────────────────────
+    mesos: dict[str, list[float]] = {}
+    for meso, desc_pct in rows_meso_ranking:
+        mesos.setdefault(meso, []).append(desc_pct)
+
+    mesorregiao_ranking = sorted(
+        [
+            {
+                "mesorregiao":      meso,
+                "total":            len(descs),
+                "desconto_mediano": round(_percentil(sorted(descs), 50), 2),
+            }
+            for meso, descs in mesos.items()
+        ],
+        key=lambda x: x["total"],
+        reverse=True,
+    )[:5]
+
+    # ── Métricas mesorregião do município buscado ────────────────────────────
     meso_resultado = None
     if codigo_ibge:
         nome_meso, ibges_meso = _carregar_mesorregiao(str(codigo_ibge))
         if nome_meso and ibges_meso:
             ibges_set      = set(ibges_meso)
             rows_meso      = [r for r in rows if str(r[1]) in ibges_set]
-            descontos_meso = [r[0] for r in rows_meso if r[0] >= 0]
+            descontos_meso = [r[0] for r in rows_meso]
             if rows_meso:
                 meso_resultado = {
                     "nome": nome_meso,
@@ -158,9 +228,11 @@ def buscar_inteligencia_mercado(
                 }
 
     return {
-        "categoria":   categoria,
-        "sp_completo": sp_metricas,
-        "mesorregiao": meso_resultado,
+        "categoria":           categoria,
+        "sp_completo":         sp_metricas,
+        "mesorregiao":         meso_resultado,
+        "por_ano":             por_ano,
+        "mesorregiao_ranking": mesorregiao_ranking,
     }
 
 
