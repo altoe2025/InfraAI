@@ -468,19 +468,30 @@ Seção 3 — Simulador:
 
 ## Ingestão PNCP — Estado atual (02/06/2026)
 
-### Problema identificado
-- `_enriquecer_vencedores()` processa 1.331 itens sem commit intermediário
-- Travamentos durante o enriquecimento perdem todo o trabalho da janela
-- Sem print de progresso nessa etapa — impossível saber se travou
-
-### Correções pendentes (ainda não aplicadas)
-- commit por página em `ingerir_janela()` e `ingerir_contratos_janela()`
-- print de progresso a cada 50 itens em `_enriquecer_vencedores()`
-- try/except por item em `_enriquecer_vencedores()`
-- commit de segurança entre janelas no `main()`
-- `KeyboardInterrupt` salva o banco antes de encerrar
+### Correções de robustez aplicadas
+- commit por página em `ingerir_janela()` e `ingerir_contratos_janela()` ✅
+- print de progresso a cada 50 itens em `_enriquecer_vencedores()` ✅
+- try/except por item em `_enriquecer_vencedores()` ✅
+- commit de segurança entre janelas no `main()` ✅
+- `KeyboardInterrupt` salva o banco antes de encerrar ✅
 
 ### Estado do banco
-- `contratacoes_infra`: 143 registros salvos
+- `contratacoes_infra`: **1.913 registros salvos**
 - `contratos_infra`: vazio
-- Janelas processadas: Mod.4 2023 (parcial)
+
+### Janelas processadas
+| Janela | Status | Registros |
+|---|---|---|
+| Mod.4 — 2023 | ✅ completo | 81 |
+| Mod.4 — 2024 | ✅ completo | 1.378 |
+| Mod.4 — 2025 | ⚠️ parcial | ~454 (rate limit PNCP nas págs 29–57 e 58–107) |
+| Mod.6 — 2023/2024/2025 | ❌ não iniciado | 0 |
+
+### Problema identificado
+- PNCP aplica rate limit agressivo após uso intenso (~840s de chamadas sequenciais)
+- Páginas bloqueadas retornam body vazio com status 200 — parecem sucesso mas não trazem dados
+- A Modalidade 6 (~21.000 registros estimados) requer estratégia diferente
+
+### Próximo passo
+- Repensar estratégia de ingestão para Mod.6 e re-ingestão da Mod.4 2025
+- Opções: sleep mais longo entre páginas, janelas menores, VPS dedicada
