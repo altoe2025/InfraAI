@@ -44,57 +44,134 @@ def init_db() -> sqlite3.Connection:
 # Coleta
 # ---------------------------------------------------------------------------
 
-def buscar_vencedor(
-    orgao_cnpj: str,
-    numero_controle: str,
-    data_publicacao: str,
-) -> tuple[str | None, str | None]:
+def ingerir_contratos_direto(
+    conn: sqlite3.Connection,
+    mapa_municipios: dict[str, str],
+    ano_inicio: int = 2023,
+    ano_fim: int = 2025,
+) -> int:
     """
-    Busca o vencedor de uma compra via endpoint de contratos do PNCP.
-    Usa janela (data_publicacao + 30d) até min(data_publicacao + 365d, hoje).
-    Filtra client-side por numeroControlePncpCompra == numero_controle.
+    Ingere contratos de infra SP diretamente do endpoint /consulta/v1/contratos.
+    Filtra SP client-side via ufSigla e categoriza por palavras-chave de infra.
+    Não depende de cruzamento com contratacoes_infra.
+    Retorna total de registros inseridos/atualizados.
     """
-    if not orgao_cnpj or not data_publicacao:
-        return None, None
-    try:
-        dt_pub   = datetime.fromisoformat(data_publicacao[:10])
-        hoje     = datetime.today()
-        data_ini = (dt_pub + timedelta(days=30)).strftime("%Y%m%d")
-        data_fim = min(dt_pub + timedelta(days=365), hoje).strftime("%Y%m%d")
-        if data_ini >= data_fim:
-            return None, None
-    except Exception:
-        return None, None
+    _BACKOFF = [2, 5]
+    hoje = date.today()
+    total_inseridos = 0
+    cursor = conn.cursor()
 
-    time.sleep(0.3)
-    try:
+    for ano in range(ano_inicio, ano_fim + 1):
+        if ano > ano_inicio:
+            print(f"  Aguardando 15s antes do ano {ano}...", flush=True)
+            time.sleep(15)
+
+        data_ini = f"{ano}0101"
+        data_fim = hoje.strftime("%Y%m%d") if ano == hoje.year else f"{ano}1231"
+        inseridos_ano = 0
         pagina = 1
+
+        print(f"\n=== Contratos diretos — {ano} ({data_ini}–{data_fim}) ===", flush=True)
+
         while True:
-            r = requests.get(
-                URL_CONTRATOS,
-                params={
-                    "cnpjOrgao":   orgao_cnpj,
-                    "dataInicial": data_ini,
-                    "dataFinal":   data_fim,
-                    "pagina":      pagina,
-                    "tamanhoPagina": 50,
-                },
-                timeout=20,
-            )
-            if r.status_code != 200 or not r.text.strip():
+            time.sleep(1)
+
+            resp = None
+            for tentativa in range(1, 4):
+                try:
+                    r = requests.get(
+                        URL_CONTRATOS,
+                        params={
+                            "uf":            "SP",
+                            "dataInicial":   data_ini,
+                            "dataFinal":     data_fim,
+                            "pagina":        pagina,
+                            "tamanhoPagina": 50,
+                        },
+                        timeout=60,
+                    )
+                    if r.status_code == 200 and r.text.strip():
+                        body = r.json()
+                        if "data" in body:
+                            resp = body
+                            break
+                except Exception:
+                    pass
+                if tentativa < 3:
+                    espera = _BACKOFF[tentativa - 1]
+                    print(f"  [RETRY {tentativa}/3] ano={ano} pág={pagina} aguardando {espera}s", flush=True)
+                    time.sleep(espera)
+
+            if resp is None:
+                print(f"  pág {pagina} — falhou após 3 tentativas, encerrando ano {ano}", flush=True)
                 break
-            body  = r.json()
-            dados = body.get("data") or []
-            for c in dados:
-                if c.get("numeroControlePncpCompra") == numero_controle:
-                    return c.get("nomeRazaoSocialFornecedor"), c.get("niFornecedor")
-            if pagina >= body.get("totalPaginas", 1):
+
+            itens = resp.get("data") or []
+            total_paginas = resp.get("totalPaginas", 1)
+
+            if not itens:
+                break
+
+            if pagina == 1:
+                print(f"  total páginas: {total_paginas} | estimativa: {total_paginas * 50} contratos", flush=True)
+
+            inseridos_pag = 0
+            for item in itens:
+                unidade = item.get("unidadeOrgao") or {}
+                if (unidade.get("ufSigla") or "").upper() != "SP":
+                    continue
+
+                objeto = item.get("objetoContrato") or ""
+                categoria = categorizar(objeto)
+                if not categoria:
+                    continue
+
+                orgao = item.get("orgaoEntidade") or {}
+                codigo_ibge = str(unidade.get("codigoIbge") or "")
+
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO contratos_infra (
+                        numero_controle, objeto, categoria, municipio_nome, codigo_ibge,
+                        mesorregiao, uf, orgao_cnpj, orgao_nome,
+                        vencedor_nome, vencedor_cnpj, valor_inicial, data_assinatura, ingerido_em
+                    ) VALUES (
+                        :numero_controle, :objeto, :categoria, :municipio_nome, :codigo_ibge,
+                        :mesorregiao, :uf, :orgao_cnpj, :orgao_nome,
+                        :vencedor_nome, :vencedor_cnpj, :valor_inicial, :data_assinatura, :ingerido_em
+                    )
+                    """,
+                    {
+                        "numero_controle": item.get("numeroControlePncpCompra"),
+                        "objeto":          objeto,
+                        "categoria":       categoria,
+                        "municipio_nome":  unidade.get("municipioNome"),
+                        "codigo_ibge":     codigo_ibge or None,
+                        "mesorregiao":     mapa_municipios.get(codigo_ibge) or None,
+                        "uf":              "SP",
+                        "orgao_cnpj":      orgao.get("cnpj"),
+                        "orgao_nome":      orgao.get("razaoSocial"),
+                        "vencedor_nome":   item.get("nomeRazaoSocialFornecedor"),
+                        "vencedor_cnpj":   item.get("niFornecedor"),
+                        "valor_inicial":   item.get("valorInicial"),
+                        "data_assinatura": item.get("dataAssinatura"),
+                        "ingerido_em":     datetime.now().isoformat(),
+                    },
+                )
+                inseridos_pag += 1
+
+            conn.commit()
+            inseridos_ano    += inseridos_pag
+            total_inseridos  += inseridos_pag
+            print(f"  pág {pagina}/{total_paginas} — {inseridos_pag} inseridos | ano={ano} total={inseridos_ano}", flush=True)
+
+            if pagina >= total_paginas:
                 break
             pagina += 1
-            time.sleep(0.1)
-    except Exception:
-        pass
-    return None, None
+
+        print(f"  Ano {ano}: {inseridos_ano} contratos de infra SP inseridos", flush=True)
+
+    return total_inseridos
 
 
 def buscar_pagina(modalidade: int, data_inicio: str, data_fim: str, pagina: int) -> dict:
@@ -206,27 +283,6 @@ def processar_item(item: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 # Ingestão por janela
 # ---------------------------------------------------------------------------
-
-def _enriquecer_vencedores(itens_infra: list[dict]) -> list[dict]:
-    """Busca o vencedor de cada item sequencialmente com sleep entre chamadas."""
-    total = len(itens_infra)
-    for i, item in enumerate(itens_infra, 1):
-        try:
-            nome, cnpj = buscar_vencedor(
-                item.get("orgao_cnpj"),
-                item.get("numero_controle"),
-                item.get("data_publicacao") or "",
-            )
-            item["vencedor_nome"] = nome
-            item["vencedor_cnpj"] = cnpj
-        except Exception as e:
-            item["vencedor_nome"] = None
-            item["vencedor_cnpj"] = None
-            print(f"  [WARN] vencedor erro item {i}/{total}: {e}", flush=True)
-        if i % 50 == 0 or i == total:
-            print(f"  enriquecendo vencedores: {i}/{total}", flush=True)
-        time.sleep(0.5)
-    return itens_infra
 
 
 def ingerir_janela(
@@ -607,8 +663,6 @@ def ingerir_janela_amostra(
         if pagina >= resp["total_paginas"]:
             break
 
-    infra = _enriquecer_vencedores(infra)
-
     inseridos = 0
     cursor = conn.cursor()
     for processado in infra:
@@ -659,25 +713,21 @@ def main(modo: str = "amostra"):
             total_contratacoes += inseridos
             print(f"  {data_ini[:4]}-{data_fim[:4]}  {brutos:>5} brutos  {inseridos:>5} infra  ({elapsed:.1f}s)", flush=True)
 
-            # --- Contratos (resultado com vencedor) ---
-            total_contratos = 0
+            # --- Contratos diretos ---
             print(flush=True)
             print("Aguardando 30s antes de iniciar contratos (rate limit)...", flush=True)
             time.sleep(30)
-            print("=== CONTRATOS — Modalidades 4 e 6 (amostra: 5 páginas / últimos 365 dias) ===", flush=True)
-            for modalidade in [4, 6]:
-                t0 = time.time()
-                brutos_c, inseridos_c = ingerir_contratos_janela_amostra(
-                    conn, modalidade, data_ini, data_fim, mapa_municipios, max_paginas=2
-                )
-                elapsed = time.time() - t0
-                total_contratos += inseridos_c
-                print(f"  Modalidade {modalidade}  {brutos_c:>5} brutos  {inseridos_c:>5} infra  ({elapsed:.1f}s)", flush=True)
+            t0 = time.time()
+            hoje_ano = date.today().year
+            total_contratos = ingerir_contratos_direto(
+                conn, mapa_municipios, ano_inicio=hoje_ano - 1, ano_fim=hoje_ano
+            )
+            elapsed = time.time() - t0
 
             elapsed_total = time.time() - t_geral
             print(flush=True)
             print(f"Contratações inseridas/atualizadas: {total_contratacoes}", flush=True)
-            print(f"Contratos inseridos/atualizados:    {total_contratos}", flush=True)
+            print(f"Contratos inseridos/atualizados:    {total_contratos}  ({elapsed:.1f}s)", flush=True)
             print(f"Tempo total: {elapsed_total:.1f}s", flush=True)
             print(flush=True)
             print(f"Modo amostra: {total_brutos} editais brutos, {total_contratacoes} de infra em contratacoes_infra.", flush=True)
@@ -709,28 +759,13 @@ def main(modo: str = "amostra"):
                 print(f"    Subtotal: {total_mod}", flush=True)
             print(flush=True)
 
-            # --- Contratos ---
-            total_contratos = 0
+            # --- Contratos diretos ---
             print("=== CONTRATOS ===", flush=True)
-            for modalidade in [4, 6]:
-                total_mod = 0
-                print(f"  Modalidade {modalidade}:", flush=True)
-                for idx, (data_ini, data_fim) in enumerate(janelas):
-                    if idx > 0:
-                        print(f"    Aguardando 60s antes da próxima janela...", flush=True)
-                        time.sleep(15)
-                    t0 = time.time()
-                    inseridos = ingerir_contratos_janela(
-                        conn, modalidade, data_ini, data_fim, mapa_municipios, modo=modo
-                    )
-                    elapsed = time.time() - t0
-                    total_mod       += inseridos
-                    total_contratos += inseridos
-                    print(f"    {data_ini[:4]}  {inseridos:>5} registros  ({elapsed:.1f}s)", flush=True)
-                    # commit de segurança entre janelas
-                    conn.commit()
-                    print(f"    [commit] banco salvo após janela {data_ini[:4]}", flush=True)
-                print(f"    Subtotal: {total_mod}", flush=True)
+            t0 = time.time()
+            total_contratos = ingerir_contratos_direto(
+                conn, mapa_municipios, ano_inicio=2023, ano_fim=date.today().year
+            )
+            elapsed = time.time() - t0
             print(flush=True)
 
             elapsed_total = time.time() - t_geral
