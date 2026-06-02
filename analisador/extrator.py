@@ -12,11 +12,14 @@ Duas abordagens:
 import anthropic
 import base64
 import json
+import logging
 import re
 import fitz          # PyMuPDF
 import pdfplumber
 from pathlib import Path
 from dotenv import dotenv_values
+
+logger = logging.getLogger(__name__)
 
 # Carrega .env da raiz do projeto independente de onde o script é executado
 _ROOT = Path(__file__).resolve().parent.parent
@@ -223,7 +226,7 @@ def extrair_planilha_texto(caminho_pdf: str) -> dict | None:
                 if i == total - 1 and any(
                     kw in txt for kw in ("Final Audit Report", "Adobe Acrobat Sign")
                 ):
-                    print(f"  [texto] Página {i+1} ignorada (audit trail)")
+                    logger.debug("  [texto] Página %d ignorada (audit trail)", i + 1)
                     continue
                 textos.append((i + 1, txt))
 
@@ -235,7 +238,7 @@ def extrair_planilha_texto(caminho_pdf: str) -> dict | None:
 
         for n_pag, txt in textos:
             itens = _parsear_itens_pagina(txt)
-            print(f"  [texto] Página {n_pag}: {len(itens)} itens")
+            logger.debug("  [texto] Página %d: %d itens", n_pag, len(itens))
             todos_itens.extend(itens)
 
         if not todos_itens:
@@ -244,7 +247,7 @@ def extrair_planilha_texto(caminho_pdf: str) -> dict | None:
         return {**cabecalho, "itens": todos_itens}
 
     except Exception as e:
-        print(f"[extrator] Erro em extrair_planilha_texto: {e}")
+        logger.debug("[extrator] Erro em extrair_planilha_texto: %s", e)
         return None
 
 
@@ -271,14 +274,14 @@ def extrair_planilha(caminho_pdf: str) -> dict | None:
         total_paginas = doc.page_count
         doc.close()
     except Exception as e:
-        print(f"[extrator] Erro ao abrir PDF: {e}")
+        logger.debug("[extrator] Erro ao abrir PDF: %s", e)
         return None
 
     if MODO_DESENVOLVIMENTO:
-        print("[DEV] Chamada à API Anthropic — confirme antes de continuar")
-        print(f"[DEV] Custo estimado: ~$0.04 por página "
-              f"({total_paginas} páginas = ~${0.04 * total_paginas:.2f} total)")
-        print("[DEV] Para prosseguir, pressione Enter. Ctrl+C para cancelar.")
+        logger.debug("[DEV] Chamada à API Anthropic — confirme antes de continuar")
+        logger.debug("[DEV] Custo estimado: ~$0.04 por página (%d páginas = ~$%.2f total)",
+                     total_paginas, 0.04 * total_paginas)
+        logger.debug("[DEV] Para prosseguir, pressione Enter. Ctrl+C para cancelar.")
         input()
 
     cliente = anthropic.Anthropic(api_key=_API_KEY, timeout=60.0)
@@ -287,12 +290,12 @@ def extrair_planilha(caminho_pdf: str) -> dict | None:
 
     for i in range(total_paginas):
         n = i + 1
-        print(f"  Processando página {n} de {total_paginas}...", end=" ", flush=True)
+        logger.debug("  Processando página %d de %d...", n, total_paginas)
 
         try:
             img_b64 = _pdf_pagina_para_base64(caminho_pdf, i)
         except Exception as e:
-            print(f"ERRO ao renderizar: {e}")
+            logger.debug("ERRO ao renderizar: %s", e)
             continue
 
         prompt = (USER_PROMPT_PRIMEIRA if i == 0 else USER_PROMPT_DEMAIS).format(
@@ -315,13 +318,13 @@ def extrair_planilha(caminho_pdf: str) -> dict | None:
                 }],
             )
         except Exception as e:
-            print(f"ERRO na API: {e}")
+            logger.debug("ERRO na API: %s", e)
             continue
 
         try:
             dados = json.loads(_limpar_json(resposta.content[0].text))
         except Exception as e:
-            print(f"ERRO ao parsear JSON: {e}")
+            logger.debug("ERRO ao parsear JSON: %s", e)
             continue
 
         itens_pag = dados.get("itens", [])
@@ -330,10 +333,10 @@ def extrair_planilha(caminho_pdf: str) -> dict | None:
             resultado_final = {k: v for k, v in dados.items() if k != "itens"}
 
         truncado = "⚠ TRUNCADO" if resposta.stop_reason == "max_tokens" else "ok"
-        print(f"{len(itens_pag)} itens [{truncado}]")
+        logger.debug("%d itens [%s]", len(itens_pag), truncado)
 
     if not resultado_final and not todos_itens:
-        print("[extrator] Nenhuma página extraída com sucesso.")
+        logger.debug("[extrator] Nenhuma página extraída com sucesso.")
         return None
 
     resultado_final["itens"] = todos_itens
@@ -426,7 +429,7 @@ def extrair_cronograma(caminho_pdf: str) -> dict:
                         continue
 
     except Exception as e:
-        print(f"[extrator] Erro em extrair_cronograma: {e}")
+        logger.debug("[extrator] Erro em extrair_cronograma: %s", e)
 
     valor_total = round(sum(i["total"] for i in itens), 2)
     return {"valor_total": valor_total, "itens": itens}
@@ -445,14 +448,14 @@ def detectar_e_extrair(caminho_pdf: str) -> dict | None:
         with pdfplumber.open(caminho_pdf) as pdf:
             texto_pag1 = pdf.pages[0].extract_text() or ""
     except Exception as e:
-        print(f"[extrator] Erro ao verificar PDF: {e}")
+        logger.debug("[extrator] Erro ao verificar PDF: %s", e)
         return None
 
     if len(texto_pag1) > 100:
-        print(f"[extrator] PDF com texto detectado ({len(texto_pag1)} chars na pág 1) — usando extração por texto (custo zero)")
+        logger.debug("[extrator] PDF com texto detectado (%d chars na pág 1) — usando extração por texto (custo zero)", len(texto_pag1))
         return extrair_planilha_texto(caminho_pdf)
     else:
-        print("[extrator] PDF-imagem detectado — usando API Claude (custo por chamada)")
+        logger.debug("[extrator] PDF-imagem detectado — usando API Claude (custo por chamada)")
         return extrair_planilha(caminho_pdf)
 
 

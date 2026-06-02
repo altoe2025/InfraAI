@@ -1,3 +1,4 @@
+import csv
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -5,8 +6,9 @@ from pathlib import Path
 from collectors.contratos import _PALAVRAS_INFRA
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH  = BASE_DIR / "data" / "pncp_infra.db"
+BASE_DIR        = Path(__file__).resolve().parent.parent
+DB_PATH         = BASE_DIR / "data" / "pncp_infra.db"
+MUNICIPIOS_PATH = BASE_DIR / "data" / "municipios_sp.csv"
 
 _NORMALIZAR = {
     "pavimentacao": "pavimentação",
@@ -28,14 +30,75 @@ _NORMALIZAR = {
 }
 
 
-def _mediana(lst: list) -> float:
-    s = sorted(lst)
-    n = len(s)
-    mid = n // 2
-    return s[mid] if n % 2 else (s[mid - 1] + s[mid]) / 2
+# ---------------------------------------------------------------------------
+# Helpers estatísticos
+# ---------------------------------------------------------------------------
+def _percentil(lst_sorted: list, p: float) -> float:
+    """Percentil linear interpolado (lst_sorted já deve estar ordenado)."""
+    n = len(lst_sorted)
+    if n == 1:
+        return lst_sorted[0]
+    idx = p / 100 * (n - 1)
+    lo, hi = int(idx), min(int(idx) + 1, n - 1)
+    return lst_sorted[lo] + (idx - lo) * (lst_sorted[hi] - lst_sorted[lo])
 
 
-def buscar_inteligencia_mercado(objeto_edital: str, uf: str = "SP", meses: int = 24) -> dict | None:
+def _metricas(descontos: list[float], total_linhas: int) -> dict:
+    """
+    Calcula métricas de desconto a partir de uma lista de descontos >= 0.
+    total_linhas é o total de contratos do grupo (incluindo acréscimos).
+    """
+    s = sorted(descontos) if descontos else []
+    if not s:
+        s = [0.0]
+    return {
+        "total_contratos":    total_linhas,
+        "desconto_mediano_pct": round(_percentil(s, 50), 2),
+        "desconto_p25_pct":     round(_percentil(s, 25), 2),
+        "desconto_p75_pct":     round(_percentil(s, 75), 2),
+        "menor_desconto_pct":   round(s[0], 2),
+        "maior_desconto_pct":   round(s[-1], 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Lookup de mesorregião
+# ---------------------------------------------------------------------------
+def _carregar_mesorregiao(codigo_ibge: str) -> tuple[str | None, list[str]]:
+    """
+    Lê municipios_sp.csv e retorna (nome_mesorregiao, ibges_da_mesorregiao).
+    Retorna (None, []) se o município não for encontrado.
+    """
+    if not MUNICIPIOS_PATH.exists():
+        return None, []
+
+    mesorregiao_id   = None
+    mesorregiao_nome = None
+    todos: list[dict] = []
+
+    with open(MUNICIPIOS_PATH, encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            todos.append(row)
+            if row["id"] == str(codigo_ibge):
+                mesorregiao_id   = row["mesorregiao_id"]
+                mesorregiao_nome = row["mesorregiao_nome"]
+
+    if not mesorregiao_id:
+        return None, []
+
+    ibges_meso = [r["id"] for r in todos if r["mesorregiao_id"] == mesorregiao_id]
+    return mesorregiao_nome, ibges_meso
+
+
+# ---------------------------------------------------------------------------
+# Função principal
+# ---------------------------------------------------------------------------
+def buscar_inteligencia_mercado(
+    objeto_edital: str,
+    codigo_ibge: str | None = None,
+    uf: str = "SP",
+    meses: int = 24,
+) -> dict | None:
     # Verificar banco
     if not DB_PATH.exists():
         print("Banco local nao encontrado. Rode scripts/ingerir_pncp.py primeiro.")
@@ -47,23 +110,21 @@ def buscar_inteligencia_mercado(objeto_edital: str, uf: str = "SP", meses: int =
     if not keywords:
         keywords = objeto_lower.split()[:3]
 
-    tipo_obra = max(keywords, key=len)
+    categoria = max(keywords, key=len)
 
-    data_corte = (datetime.today() - timedelta(days=meses * 30)).strftime("%Y-%m-%d")
+    data_corte   = (datetime.today() - timedelta(days=meses * 30)).strftime("%Y-%m-%d")
     placeholders = ",".join("?" * len(keywords))
 
     conn = sqlite3.connect(DB_PATH)
     try:
-        # Verificar se a tabela tem registros
         total_banco = conn.execute("SELECT COUNT(*) FROM contratacoes_infra").fetchone()[0]
         if total_banco == 0:
-            print("Banco local nao encontrado. Rode scripts/ingerir_pncp.py primeiro.")
+            print("Banco local vazio. Rode scripts/ingerir_pncp.py primeiro.")
             return None
 
         rows = conn.execute(
             f"""
-            SELECT desconto_pct, valor_estimado, valor_homologado,
-                   orgao_nome, municipio_nome, objeto, numero_controle
+            SELECT desconto_pct, codigo_ibge
             FROM contratacoes_infra
             WHERE categoria IN ({placeholders})
               AND uf = ?
@@ -78,48 +139,28 @@ def buscar_inteligencia_mercado(objeto_edital: str, uf: str = "SP", meses: int =
     if not rows:
         return None
 
-    descontos    = []
-    acrescimos   = []
-    exemplos_raw = []
+    # ── Métricas SP completo ────────────────────────────────────────────────
+    descontos_sp   = [r[0] for r in rows if r[0] >= 0]
+    sp_metricas    = _metricas(descontos_sp, len(rows))
 
-    for desconto_pct, estimado, homologado, orgao, municipio, objeto, numero in rows:
-        if desconto_pct >= 0:
-            descontos.append(desconto_pct)
-        else:
-            acrescimos.append(desconto_pct)
-        exemplos_raw.append({
-            "orgao":            orgao or "",
-            "municipio":        municipio or "",
-            "objeto":           objeto or "",
-            "valor_estimado":   estimado,
-            "valor_homologado": homologado,
-            "desconto_pct":     round(desconto_pct, 2),
-            "numero_controle":  numero or "",
-        })
-
-    pcts_desc = descontos or [0.0]
-    n = len(rows)
-    exemplos = sorted(exemplos_raw, key=lambda x: x["desconto_pct"], reverse=True)[:3]
-
-    amostra_confiavel = n >= 10
-    nota_cobertura = (
-        f"{n} contratos encontrados no banco local (últimos {meses} meses, uf={uf})."
-        if amostra_confiavel
-        else f"Amostra pequena ({n} contratos) — rode ingerir_pncp.py para ampliar a base."
-    )
+    # ── Métricas mesorregião ────────────────────────────────────────────────
+    meso_resultado = None
+    if codigo_ibge:
+        nome_meso, ibges_meso = _carregar_mesorregiao(str(codigo_ibge))
+        if nome_meso and ibges_meso:
+            ibges_set      = set(ibges_meso)
+            rows_meso      = [r for r in rows if str(r[1]) in ibges_set]
+            descontos_meso = [r[0] for r in rows_meso if r[0] >= 0]
+            if rows_meso:
+                meso_resultado = {
+                    "nome": nome_meso,
+                    **_metricas(descontos_meso, len(rows_meso)),
+                }
 
     return {
-        "tipo_obra":            tipo_obra,
-        "total_analisado":      n,
-        "acrescimos_count":     len(acrescimos),
-        "acrescimos_pct_total": round(len(acrescimos) / n * 100, 1),
-        "desconto_mediano_pct": round(_mediana(pcts_desc), 2),
-        "desconto_medio_pct":   round(sum(pcts_desc) / len(pcts_desc), 2),
-        "desconto_minimo_pct":  round(min(pcts_desc), 2),
-        "desconto_maximo_pct":  round(max(pcts_desc), 2),
-        "amostra_confiavel":    amostra_confiavel,
-        "nota_cobertura":       nota_cobertura,
-        "exemplos":             exemplos,
+        "categoria":   categoria,
+        "sp_completo": sp_metricas,
+        "mesorregiao": meso_resultado,
     }
 
 

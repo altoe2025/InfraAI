@@ -17,6 +17,7 @@ from analisador.estrutural import (
     verificar_coerencia_cronograma,
 )
 from analisador.simulador import simular
+from collectors.mercado import buscar_inteligencia_mercado
 
 # ---------------------------------------------------------------------------
 # Inputs (serão substituídos pelo frontend)
@@ -27,12 +28,17 @@ REGIME             = "lucro_presumido"   # simples | lucro_presumido | lucro_rea
 ADM_CENTRAL_PCT    = 4.0
 LUCRO_DESEJADO_PCT = 8.0
 DESONERADO         = False
+CODIGO_IBGE        = "3508405"           # Cabreúva/SP
 
 # ---------------------------------------------------------------------------
 # Helpers de formatação
 # ---------------------------------------------------------------------------
 SEP_DUPLO  = "━" * 50
 SEP_SIMPLES = "─" * 50
+
+
+def fmt_pct(valor: float) -> str:
+    return f"{valor:,.2f}%".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def _r(valor) -> str:
@@ -44,10 +50,10 @@ def _r(valor) -> str:
 
 
 def _p(valor) -> str:
-    """Formata percentual: 23,37%"""
+    """Formata percentual BR: 23,37%"""
     if valor is None:
         return "N/A"
-    return f"{float(valor):.2f}%"
+    return fmt_pct(float(valor))
 
 
 def _t(texto, n=50) -> str:
@@ -101,7 +107,7 @@ def main():
     for i in grupo_a:
         banco  = str(i.get("banco") or "").strip() or "—"
         codigo = str(i.get("codigo") or "").strip() or "—"
-        print(f"  rank {i['rank']:>2} | {i['percentual_acumulado']:>6.2f}% acum | "
+        print(f"  rank {i['rank']:>2} | {fmt_pct(i['percentual_acumulado']):>9} acum | "
               f"{_r(i['preco_total'])} | {banco:<12} | {codigo:<12} | {_t(i['descricao'], 55)}")
 
     # [BDI] ----------------------------------------------------------------
@@ -169,7 +175,8 @@ def main():
     alertas_a = s["alertas_grupo_a"]
     if alertas_a:
         for a in alertas_a:
-            print(f"  {a['desvio_pct']:+.1f}%  {a['banco']}  {_t(a['descricao'])}")
+            sinal = "+" if a['desvio_pct'] >= 0 else ""
+            print(f"  {sinal}{fmt_pct(a['desvio_pct'])}  {a['banco']}  {_t(a['descricao'])}")
             print(f"    Planilha: {_r(a['preco_planilha'])} | SINAPI: {_r(a['preco_sinapi'])}")
     else:
         print("Nenhum alerta no Grupo A.")
@@ -213,7 +220,8 @@ def main():
         sinal_txt = "folga para competir"
     else:
         sinal_txt = "insuficiente para o lucro desejado"
-    print(f"  Margem disponível     : {margem:+.2f}%  ({sinal_txt})")
+    sinal_margem = "+" if margem >= 0 else ""
+    print(f"  Margem disponível     : {sinal_margem}{fmt_pct(margem)}  ({sinal_txt})")
     print()
     print("  O que isso significa:")
     if margem >= 0:
@@ -232,11 +240,47 @@ def main():
     print("  " + "─" * 70)
     for c in sim["cenarios"]:
         viavel = "✓" if c["viavel"] else "✗"
-        print(f"  {c['desconto_pct']:>5.1f}%  {_r(c['valor_proposta']):>16}  "
+        print(f"  {fmt_pct(c['desconto_pct']):>8}  {_r(c['valor_proposta']):>16}  "
               f"{_p(c['bdi_efetivo_pct']):>12}  {_p(c['lucro_pct']):>7}  "
               f"{_r(c['lucro_valor']):>14}  {viavel}")
     print()
     print(f"Desconto máximo viável: {_p(sim['desconto_maximo_pct'])}")
+
+    # ══════════════════════════════════════════════════════════════════════
+    print()
+    print(SEP_SIMPLES)
+    print("SEÇÃO 4 — INTELIGÊNCIA DE MERCADO")
+    print(SEP_SIMPLES)
+
+    mercado = buscar_inteligencia_mercado(
+        objeto_edital=dados.get("obra", ""),
+        codigo_ibge=CODIGO_IBGE,
+    )
+
+    if not mercado:
+        print("\nDados indisponíveis — rode scripts/ingerir_pncp.py para popular o banco local.")
+    else:
+        sp = mercado["sp_completo"]
+        meso = mercado["mesorregiao"]
+
+        print()
+        print("[SP — ESTADO COMPLETO]")
+        print(f"Categoria         : {mercado['categoria']}")
+        print(f"Contratos         : {sp['total_contratos']}")
+        print(f"Desconto mediano  : {_p(sp['desconto_mediano_pct'])}")
+        print(f"Faixa comum       : {_p(sp['desconto_p25_pct'])} a {_p(sp['desconto_p75_pct'])}  (P25 a P75)")
+        print(f"Min / Max         : {_p(sp['menor_desconto_pct'])} / {_p(sp['maior_desconto_pct'])}")
+
+        print()
+        if meso is None:
+            print("[MESORREGIÃO]")
+            print("Dados insuficientes para esta mesorregião.")
+        else:
+            print(f"[MESORREGIÃO — {meso['nome'].upper()}]")
+            print(f"Contratos         : {meso['total_contratos']}")
+            print(f"Desconto mediano  : {_p(meso['desconto_mediano_pct'])}")
+            print(f"Faixa comum       : {_p(meso['desconto_p25_pct'])} a {_p(meso['desconto_p75_pct'])}  (P25 a P75)")
+            print(f"Min / Max         : {_p(meso['menor_desconto_pct'])} / {_p(meso['maior_desconto_pct'])}")
 
     print()
     print(SEP_DUPLO)
